@@ -8,6 +8,7 @@ import sqlite3
 import tarfile
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,7 +141,7 @@ class TestRaster(unittest.TestCase):
         result=mapbuild.build_mbtiles(self.geo,out,(144.18,-36.82,144.31,-36.68),(10,11,12))
         self.assertEqual(result['tiles'],9)
         self.assertEqual(result['zooms'],{10:1,11:2,12:6})
-        with sqlite3.connect(out) as db:
+        with closing(sqlite3.connect(out)) as db:      # closed: Windows cannot delete an open file
             self.assertEqual(db.execute("SELECT value FROM metadata WHERE name='format'").fetchone()[0],'png')
             self.assertIn('OpenStreetMap contributors',db.execute("SELECT value FROM metadata WHERE name='attribution'").fetchone()[0])
             png=db.execute('SELECT tile_data FROM tiles LIMIT 1').fetchone()[0]
