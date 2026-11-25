@@ -1716,7 +1716,9 @@ def _setx_quote(value: str) -> str:
 def field_env(vault: Vault, shell: str) -> str:
     root = vault.root
     zims = sorted(str(os_path(root, rel)) for rel in vault.file_records() if rel.endswith(".zim"))
-    pairs = [("BLACKBOX_VAULT", str(root)), ("OLLAMA_MODELS", str(os_path(root, "ai/ollama"))), ("OLLAMA_NOPRUNE", "1")]
+    # OLLAMA_NO_CLOUD: Ollama 0.40 otherwise fetches a cloud model list from ollama.com at start and every few hours.
+    pairs = [("BLACKBOX_VAULT", str(root)), ("OLLAMA_MODELS", str(os_path(root, "ai/ollama"))), ("OLLAMA_NOPRUNE", "1"),
+             ("OLLAMA_NO_CLOUD", "1")]
     lines = []
     if shell == "powershell":
         lines += [f'$env:{k} = "{v}"' for k, v in pairs]

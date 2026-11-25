@@ -164,9 +164,10 @@ class HttpTests(unittest.TestCase):
         code,blob,headers=self.request('/api/backup')
         self.assertEqual(code,200)
         self.assertTrue(blob.startswith(b'SQLite format 3'))
-        with tempfile.NamedTemporaryFile(suffix='.sqlite3') as temp:
-            temp.write(blob);temp.flush()
-            con=sqlite3.connect(temp.name)
+        # A closed file in a temporary folder: Windows cannot reopen an open NamedTemporaryFile.
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'backup.sqlite3';path.write_bytes(blob)
+            con=sqlite3.connect(str(path))
             try:self.assertEqual(con.execute('PRAGMA integrity_check').fetchone()[0],'ok')
             finally:con.close()
 

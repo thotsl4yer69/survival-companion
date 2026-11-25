@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 try:
@@ -130,7 +131,7 @@ def build_mbtiles(geojsonseq,output,bounds,zooms=(10,11,12,13,14)):
     if temp.exists():temp.unlink()
     counts={};features_drawn=0
     try:
-        with sqlite3.connect(temp) as db:
+        with closing(sqlite3.connect(temp)) as db:
             db.executescript('''CREATE TABLE metadata(name TEXT PRIMARY KEY, value TEXT);
                              CREATE TABLE tiles(zoom_level INTEGER,tile_column INTEGER,tile_row INTEGER,tile_data BLOB);
                              CREATE UNIQUE INDEX tile_unique ON tiles(zoom_level,tile_column,tile_row);''')
@@ -164,7 +165,8 @@ def build_mbtiles(geojsonseq,output,bounds,zooms=(10,11,12,13,14)):
                         db.execute('INSERT INTO tiles VALUES(?,?,?,?)',(z,xx,2**z-1-yy,data.getvalue()))
                 counts[z]=(right-left+1)*(bottom-top+1)
                 db.commit()
-        temp.replace(output)
+            db.commit()
+        temp.replace(output)      # closed above: Windows cannot rename a file that is still open
     finally:
         if temp.exists():temp.unlink()
     return {'tiles':sum(counts.values()),'zooms':counts,'drawn_features_per_zoom_total':features_drawn,'size_bytes':output.stat().st_size}

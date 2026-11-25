@@ -92,10 +92,11 @@ class TestAssets(unittest.TestCase):
         r=prepare.fetch_one('mini',self.catalog['sources']['mini'],self.data,opener=None)
         self.assertEqual(r['size'],84)
     def test_safe_paths(self):
-        for name in ('../test','/tmp/abc','.','folder\\name','a/../../z'):
+        for name in ('../test','/tmp/abc','.','folder\\name','a/../../z','C:/x','a//b','a/','c:file'):
             with self.subTest(name=name),self.assertRaises(ValueError):
                 prepare.safe_relpath(name)
-        self.assertEqual(str(prepare.safe_relpath('data/file.gguf')),'data/file.gguf')
+        self.assertEqual(prepare.safe_relpath('data/file.gguf').as_posix(),'data/file.gguf')
+        self.assertEqual(prepare.safe_relpath('data/file.gguf'),Path('data','file.gguf'))
     def test_source_url_must_be_https(self):
         catalog=dict(self.catalog);catalog['sources']={'mini':dict(self.catalog['sources']['mini'],url='http://example.org/a')}
         self.catalog_path.write_text(json.dumps(catalog))

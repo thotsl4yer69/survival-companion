@@ -36,7 +36,7 @@ class ReviewedIssues(unittest.TestCase):
             self.assertEqual(app.main(['backup',str(Path(self.tmp.name)/'cmd.sqlite3')]),0)
         self.assertEqual(self.host.store.one('SELECT status FROM messages')['status'],'queued-for-radio')
 
-    @unittest.skipUnless(os.name=='posix','fcntl requires POSIX')
+    @unittest.skipUnless(os.name in ('posix','nt'),'needs flock (Linux) or msvcrt (Windows)')
     def test_exclusive_radio_lock_blocks_second_server(self):
         with app.radio_ownership(self.path):
             with self.assertRaisesRegex(OSError,'already owned'):
@@ -50,7 +50,7 @@ class ReviewedIssues(unittest.TestCase):
             self.host.store.recover_radio_outbox()
         self.assertEqual(self.host.store.one("SELECT COUNT(*) AS n FROM messages WHERE status='requires-manual-review'")['n'],2)
 
-    @unittest.skipUnless(os.name=='posix','fcntl requires POSIX')
+    @unittest.skipUnless(os.name in ('posix','nt'),'needs flock (Linux) or msvcrt (Windows)')
     def test_radio_server_startup_is_only_recovery_path(self):
         self._queue()
         class FakeRadioWorker:

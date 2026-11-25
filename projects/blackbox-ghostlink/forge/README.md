@@ -63,7 +63,7 @@ zstd -dc "$V/runtimes/linux-arm64/ollama-linux-arm64-v0.40.17.tar.zst"          
 zstd -dc "$V/runtimes/linux-arm64-jetpack6/ollama-linux-arm64-jetpack6-v0.40.17.tar.zst" | sudo tar -xf - -C /usr/local
 mkdir -p ~/kiwix && tar -xzf "$V/runtimes/linux-arm64/kiwix-tools_linux-aarch64-3.8.2.tar.gz" -C ~/kiwix --strip-components=1
 python3 "$V/.forge/tool/forge.py" verify "$V"           # the Vault carries its own copy of Forge
-eval "$(python3 "$V/.forge/tool/forge.py" env "$V" --shell sh)"   # sets OLLAMA_MODELS, OLLAMA_NOPRUNE
+eval "$(python3 "$V/.forge/tool/forge.py" env "$V" --shell sh)"   # sets OLLAMA_MODELS, OLLAMA_NOPRUNE, OLLAMA_NO_CLOUD
 ollama serve &  sleep 3 && ollama run qwen3:4b "How do I make water safe to drink?"
 ~/kiwix/kiwix-serve --address=127.0.0.1 --port=8790 "$V"/knowledge/zim/*.zim &   # library at http://127.0.0.1:8790
 ```

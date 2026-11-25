@@ -17,7 +17,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
-from pathlib import Path
+from contextlib import closing
+from pathlib import Path, PurePosixPath
 
 CATALOG = Path(__file__).with_name('catalog.json')
 CHUNK = 1024 * 1024
@@ -50,12 +51,13 @@ def read_catalog(path=CATALOG):
 
 
 def safe_relpath(value):
-    if not isinstance(value,str) or '\\' in value or value.startswith('/'):
+    """A forward-slash relative name inside the asset root, as a native Path (catalogue names are POSIX on every OS)."""
+    if not isinstance(value,str) or not value or '\\' in value or ':' in value or value.startswith('/'):
         raise ValueError('Unsafe relative asset name')
-    p=Path(value)
-    if not value or value=='.' or any(x in ('..','.','') for x in p.parts) or p.is_absolute() or str(p)!=value:
+    p=PurePosixPath(value)
+    if value=='.' or any(x in ('..','.','') for x in value.split('/')) or p.is_absolute() or p.as_posix()!=value:
         raise ValueError('Unsafe relative asset name')
-    return p
+    return Path(*p.parts)
 
 
 def sha256_file(path):
@@ -170,7 +172,8 @@ def validate_map(path):
     path=Path(path)
     if not path.is_file() or path.is_symlink():raise ValueError('Rendered raster map is missing')
     # Read-only URI prevents an existing untrusted file being mutated on inspection.
-    with sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True) as db:
+    # closing(): sqlite3's own context manager never closes, and Windows keeps an open file locked.
+    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
         fmt=db.execute("SELECT value FROM metadata WHERE name='format'").fetchone()
         if not fmt or fmt[0].lower()!='png':raise ValueError('Expected raster PNG MBTiles format')
         count=db.execute('SELECT COUNT(*) FROM tiles').fetchone()[0]

@@ -1,3 +1,24 @@
+# BLACKBOX + GHOSTLINK v0.4.1 — assistant and Windows fixes
+
+**Local assistant**
+- Thinking models (Qwen3, the Vault's default) now get a real output budget: `num_predict` 2048 instead of 400, an 8192-token context and a 600 s timeout, all adjustable (`BLACKBOX_OLLAMA_NUM_PREDICT`, `_NUM_CTX`, `_TIMEOUT`, `_THINK`; see README). In 0.4.0 Qwen3 spent all 400 tokens reasoning, so every answer came back blank.
+- Reasoning is kept out of the answer (Ollama's `thinking` field, or inline `<think>` blocks). A reply that ran out of budget is marked incomplete and says which setting to raise, instead of being blank.
+- Reference search takes plain questions. 0.4.0 required every word ("how", "do", "I"…) to appear, so "How do I make water safe to drink?" found nothing. Stop words are now dropped, the remaining terms are OR-ed and ranked (bm25), 3+ letter terms match as prefixes, and questions up to the assistant's 500-character limit are accepted (search alone allowed 120).
+- The browser shows that the model is working and blocks double submits. Timeouts report "unreachable or too slow" (also Python 3.9 `socket.timeout`).
+
+**Windows (all 17 failing tests now pass on Windows)**
+- `offline/prepare.py`: nested asset names were all rejected on Windows (`str(Path('a/b'))` is `a\b`). Names are now checked as POSIX paths; drive-style names (`C:x`) are rejected.
+- `offline/render_map.py` and `validate_map`: SQLite handles are closed before renaming or deleting (Windows locks open files).
+- MBTiles are opened through `Path.as_uri()`, which is correct for Windows drive paths.
+- Oversized request bodies (up to 1 MiB) are read and discarded before the 400, so clients get the error instead of a connection reset.
+- The radio ownership lock works on Windows (msvcrt), so GHOSTLINK can own a Meshtastic node on a Windows desktop. Two servers still cannot share one outbox.
+- Test portability: backup check without reopening an open temporary file; radio lock tests run on Windows.
+- Repository `.gitattributes`: LF for everything (CRLF for `.cmd`/`.bat`), so a Windows clone no longer fails `tools/verify_integrity.py`.
+
+Forge (S1) is unchanged. Physical hardware and RF operation remain unverified.
+
+---
+
 See [docs/RELEASE_0.4.0.md](docs/RELEASE_0.4.0.md) for the current v0.4.0 build. The v0.3.1 notes below remain as historical audit context.
 
 ---

@@ -1,5 +1,6 @@
 """Validation, privacy and failure-path tests beyond the default API happy path."""
 import json
+import os
 import tempfile
 import threading
 import time
@@ -136,5 +137,107 @@ class LocalAssistantTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.safe_number(float('nan'),'charge')
         with self.assertRaises(ValueError):app.bad_text('X'*600,'label',100)
         with self.assertRaises(ValueError):app.bad_text('\x00','label',10)
+
+class AssistantRegressionTests(unittest.TestCase):
+    """0.4.1: plain questions find documents; thinking models get a budget and an honest result."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.host=app.Blackbox(Path(self.tmp.name)/'test.sqlite3',model='qwen3:4b')
+
+    def tearDown(self):self.tmp.cleanup()
+
+    def ask(self,reply,env=None,question='How do I make water safe to drink?'):
+        seen={}
+        class Dummy:
+            def __enter__(self):return self
+            def __exit__(self,*args):pass
+            def read(self,n):return json.dumps(reply).encode()
+        class Opener:
+            def open(self,request,timeout):
+                seen['body']=json.loads(request.data);seen['timeout']=timeout;seen['url']=request.full_url
+                return Dummy()
+        with patch.dict(os.environ,env or {},clear=False),patch('urllib.request.build_opener',return_value=Opener()):
+            result=self.host.assist(question,True)
+        return result,seen
+
+    def test_plain_question_finds_the_water_document(self):
+        for fts in (True,False):
+            with self.subTest(fts=fts):
+                self.host.store.fts=fts
+                hits=self.host.store.search_knowledge('How do I make water safe to drink?')
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]['slug'],'01-water')
+        self.assertEqual(self.host.store.search_knowledge('xyzzy plugh frobnicate'),[])
+
+    def test_stopword_only_and_long_questions(self):
+        self.assertIsInstance(self.host.store.search_knowledge('how to'),list)
+        self.host.store.search_knowledge('water '*80)           # assist() allows 500 characters; search must too
+
+    def test_default_request(self):
+        result,seen=self.ask({'response':'Boil it [01-water]','done_reason':'stop','eval_count':12})
+        self.assertEqual(seen['url'],'http://127.0.0.1:11434/api/generate')
+        self.assertEqual(seen['body']['options']['num_predict'],2048)
+        self.assertEqual(seen['body']['options']['num_ctx'],8192)
+        self.assertNotIn('think',seen['body'])
+        self.assertEqual(seen['timeout'],600)
+        self.assertLessEqual(seen['body']['prompt'].count('\n['),4)
+        self.assertIn('[01-water]',seen['body']['prompt'])
+        self.assertEqual(result['answer'],'Boil it [01-water]')
+        self.assertNotIn('incomplete',result)
+        self.assertEqual(result['tokens'],12)
+
+    def test_settings_from_environment(self):
+        env={'BLACKBOX_OLLAMA_NUM_PREDICT':'777','BLACKBOX_OLLAMA_NUM_CTX':'4096',
+             'BLACKBOX_OLLAMA_TIMEOUT':'42','BLACKBOX_OLLAMA_THINK':'false'}
+        _,seen=self.ask({'response':'ok','done_reason':'stop'},env)
+        self.assertEqual((seen['body']['options']['num_predict'],seen['body']['options']['num_ctx']),(777,4096))
+        self.assertEqual(seen['timeout'],42)
+        self.assertIs(seen['body']['think'],False)
+        _,seen=self.ask({'response':'ok'},{'BLACKBOX_OLLAMA_THINK':'high'})
+        self.assertEqual(seen['body']['think'],'high')
+
+    def test_invalid_settings_are_rejected(self):
+        for env in ({'BLACKBOX_OLLAMA_NUM_PREDICT':'lots'},{'BLACKBOX_OLLAMA_NUM_PREDICT':'5'},
+                    {'BLACKBOX_OLLAMA_TIMEOUT':'0'},{'BLACKBOX_OLLAMA_THINK':'maybe'}):
+            with self.subTest(env=env),self.assertRaises(ValueError):
+                self.ask({'response':'unused'},env)
+
+    def test_budget_spent_thinking_is_reported_not_blank(self):
+        result,_=self.ask({'response':'','thinking':'Hmm. '*300,'done_reason':'length','eval_count':2048})
+        self.assertTrue(result['incomplete'])
+        self.assertIn('BLACKBOX_OLLAMA_NUM_PREDICT',result['answer'])
+        self.assertIn('2048',result['answer'])
+
+    def test_inline_think_block_is_removed(self):
+        result,_=self.ask({'response':'<think>long reasoning</think>\nBoil for one minute [01-water].','done_reason':'stop'})
+        self.assertEqual(result['answer'],'Boil for one minute [01-water].')
+        result,_=self.ask({'response':'<think>never closed','done_reason':'length','eval_count':9})
+        self.assertTrue(result['incomplete'])
+
+    def test_cut_off_answer_is_marked(self):
+        result,_=self.ask({'response':'Boil for','done_reason':'length','eval_count':2048})
+        self.assertTrue(result['incomplete'])
+        self.assertTrue(result['answer'].startswith('Boil for'))
+        self.assertIn('Cut off',result['answer'])
+
+
+class OversizedBodyTests(unittest.TestCase):
+    """0.4.1: an oversized body is drained, so the client gets the 400 (Windows reset the connection before)."""
+    def test_large_body_gets_a_400(self):
+        tmp=tempfile.TemporaryDirectory()
+        host=app.Blackbox(Path(tmp.name)/'test.sqlite3')
+        srv=app.Server(('127.0.0.1',0),host)
+        thread=threading.Thread(target=srv.serve_forever,daemon=True);thread.start()
+        try:
+            body=json.dumps({'title':'A','body':'A'*(app.MAX_DRAIN-200)}).encode()
+            req=urllib.request.Request(f'http://127.0.0.1:{srv.server_address[1]}/api/notes',data=body,method='POST',
+                                       headers={'Content-Type':'application/json'})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req,timeout=10)
+            self.assertEqual(ctx.exception.code,400)
+            self.assertIn('64 KiB',json.loads(ctx.exception.read())['error'])
+        finally:
+            srv.shutdown();srv.server_close();thread.join(2);tmp.cleanup()
+
 
 if __name__=='__main__':unittest.main()

@@ -11,6 +11,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import sys
 import tempfile
@@ -40,6 +41,15 @@ LIBRARY_LINK = re.compile(r"/library/(c|d)/(\d{1,12})/([A-Za-z0-9_-]{22})/(.*)")
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 SAFE_CTYPE = re.compile(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:\s*;\s*[A-Za-z0-9_-]+=[A-Za-z0-9_.+\-\"]+)*")
 MAX_BODY = 65536
+MAX_DRAIN = 16 * MAX_BODY        # an oversized body up to this size is read and discarded so the client gets the 400
+OLLAMA_GENERATE = "http://127.0.0.1:11434/api/generate"   # loopback only, by design
+THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S)
+# Words that carry no search meaning in a question ("How do I make water safe to drink?" -> make water safe drink).
+STOPWORDS = frozenset("""a about after again all am an and any are as at be because been before being between both but by
+can could did do does doing down during each few for from further had has have having he her here hers him his how i if
+in into is it its itself just me more most my myself no nor not now of off on once only or other our ours out over own
+same she should so some such than that the their them then there these they this those through to too under until up
+very was we were what when where which while who whom why will with would you your yours""".split())
 SAFE_RECIPIENT = re.compile(r"^(broadcast|![0-9a-fA-F]{8})$")
 UTC = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -235,21 +245,35 @@ class Store:
             db.commit()
 
     def search_knowledge(self, term, limit=12):
-        term = bad_text(term, "Search", 120)
-        tokens = re.findall(r"[\w-]+", term, flags=re.UNICODE)[:10]
-        if not tokens:
+        """Ranked search that accepts plain questions.
+
+        Stop words are dropped and the remaining terms are OR-ed, so a document needs only some of them;
+        bm25 ranks documents matching more (and rarer) terms first. Terms of 3+ characters also match as
+        prefixes ("drink" finds "drinking").
+        """
+        term = bad_text(term, "Search", 500)
+        tokens = [t.lower() for t in re.findall(r"[\w-]+", term, flags=re.UNICODE)]
+        keys = list(dict.fromkeys(t for t in tokens if t not in STOPWORDS)) or list(dict.fromkeys(tokens))
+        keys = keys[:10]
+        if not keys:
             return []
         if self.fts:
-            expression = " AND ".join('"' + t.replace('"', '') + '"' for t in tokens)
+            expression = " OR ".join('"' + t.replace('"', '') + '"' + ("*" if len(t) >= 3 else "") for t in keys)
             try:
                 return self.query("SELECT slug,title,substr(body,1,2400) AS body "
                                   "FROM knowledge_fts WHERE knowledge_fts MATCH ? "
                                   "ORDER BY bm25(knowledge_fts) LIMIT ?", (expression, limit))
             except sqlite3.OperationalError:
                 pass
-        needle = "%" + "%".join(tokens) + "%"
-        return self.query("SELECT slug,title,substr(body,1,2400) AS body FROM knowledge "
-                          "WHERE title LIKE ? OR body LIKE ? ORDER BY title LIMIT ?", (needle, needle, limit))
+        scored = []
+        for row in self.query("SELECT slug,title,body FROM knowledge"):
+            text = (row["title"] + "\n" + row["body"]).lower()
+            hits = sum(1 for k in keys if k in text)
+            if hits:
+                scored.append((-hits, row["title"].lower(), {"slug": row["slug"], "title": row["title"],
+                                                              "body": row["body"][:2400]}))
+        scored.sort(key=lambda item: item[:2])
+        return [item[2] for item in scored[:limit]]
 
     def search_knowledge_any(self, words, limit=8):
         """Notes matching ANY of the words (the library re-ranks them); search_knowledge keeps AND semantics."""
@@ -353,7 +377,8 @@ def estimate_power(x):
 
 @contextmanager
 def open_mbtiles(path):
-    con=sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro",uri=True)
+    # as_uri() gives file:///E:/... on Windows and file:///... elsewhere (percent-encoded), read-only.
+    con=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True)
     try:yield con
     finally:con.close()
 
@@ -681,13 +706,20 @@ class Blackbox:
                     "answer":"Search results from locally indexed reference files. No AI inference performed."}
         if not self.model:
             raise ValueError("Local Ollama model not configured; search works without it")
-        context = '\n\n'.join(f'[{d["slug"]}] {d["body"][:1500]}' for d in docs) or "No matching local references."
-        payload = json.dumps({"model":self.model,"stream":False,
+        num_predict = env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
+        num_ctx = env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
+        timeout = env_int("BLACKBOX_OLLAMA_TIMEOUT", 600, 10, 7200)
+        think = env_think("BLACKBOX_OLLAMA_THINK")
+        context = '\n\n'.join(f'[{d["slug"]}] {d["body"][:1500]}' for d in docs[:4]) or "No matching local references."
+        body = {"model":self.model,"stream":False,
                 "prompt":"You are an offline reference assistant. Only cite the supplied references. "
                           "State uncertainties; never invent procedures or claim to be emergency services. "
                           "If not supported by references, say so.\n\nReferences:\n"+context+"\n\nQuestion: "+question,
-                "options":{"temperature":0.2,"num_predict":400}}).encode()
-        req = urllib.request.Request("http://127.0.0.1:11434/api/generate",data=payload,
+                "options":{"temperature":0.2,"num_predict":num_predict,"num_ctx":num_ctx}}
+        if think is not None:
+            body["think"] = think    # only when configured: models without thinking reject the field
+        payload = json.dumps(body).encode()
+        req = urllib.request.Request(OLLAMA_GENERATE,data=payload,
                                      headers={"Content-Type":"application/json"})
         # A loopback target is not automatically proxy-safe; environment proxy
         # variables can forward the entire private prompt outside the machine.
@@ -696,11 +728,53 @@ class Blackbox:
             def redirect_request(self, request, fp, code, msg, headers, newurl):
                 return None
         opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirect())
-        with opener.open(req,timeout=90) as response:
-            result=json.loads(response.read(1_000_000))
-        return {"mode":"local-ollama","answer":str(result.get("response", ""))[:5000],
-                "sources":[{"slug":x["slug"],"title":x["title"]} for x in docs],
-                "warning":"Model output is not verified emergency or medical guidance."}
+        with opener.open(req,timeout=timeout) as response:
+            result=json.loads(response.read(4_000_000))
+        if not isinstance(result,dict):
+            raise ValueError("Unexpected reply from the local model")
+        # Thinking models: Ollama returns the reasoning in "thinking"; older builds inline it as <think>...</think>.
+        answer = THINK_BLOCK.sub("", str(result.get("response") or "")).strip()
+        done = str(result.get("done_reason") or "")
+        tokens = result.get("eval_count") if isinstance(result.get("eval_count"), int) else 0
+        out = {"mode":"local-ollama","answer":answer[:8000],"model":self.model,"done_reason":done,"tokens":tokens,
+               "sources":[{"slug":x["slug"],"title":x["title"]} for x in docs],
+               "warning":"Model output is not verified emergency or medical guidance."}
+        if not answer:
+            out["incomplete"] = True
+            out["answer"] = (f"No answer: the model used its whole output budget ({tokens} tokens) reasoning before it "
+                             f"answered. Raise BLACKBOX_OLLAMA_NUM_PREDICT (now {num_predict}) or use a model without "
+                             "a thinking phase." if done == "length" else "No answer: the model returned an empty response.")
+        elif done == "length":
+            out["incomplete"] = True
+            out["answer"] = answer[:8000] + f"\n\n[Cut off at the output limit of {num_predict} tokens.]"
+        return out
+
+
+def env_int(name, default, low, high):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number") from None
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def env_think(name):
+    """None (leave it to the model), True/False, or a level for models that take one."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("low", "medium", "high"):
+        return raw
+    raise ValueError(f"{name} must be true, false, low, medium or high")
 
 
 def handler_factory():
@@ -867,7 +941,18 @@ def handler_factory():
         def _json(self):
             try: n=int(self.headers.get("Content-Length", "0"))
             except ValueError: raise ValueError("Invalid content length") from None
-            if not 0<n<=MAX_BODY: raise ValueError("JSON body required (maximum 64 KiB)")
+            if not 0<n<=MAX_BODY:
+                if MAX_BODY<n<=MAX_DRAIN:
+                    # Read and discard the oversized body: closing with unread data makes Windows reset the
+                    # connection, and the client would see a network error instead of this 400.
+                    remaining=n
+                    while remaining>0:
+                        chunk=self.rfile.read(min(65536,remaining))
+                        if not chunk:break
+                        remaining-=len(chunk)
+                else:
+                    self.close_connection=True
+                raise ValueError("JSON body required (maximum 64 KiB)")
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("Content-Type must be application/json")
             try: data=json.loads(self.rfile.read(n))
@@ -1034,8 +1119,8 @@ def handler_factory():
                 return self._send(502,{"error":str(error)[:250]})
             except (TypeError,ValueError) as error:
                 return self._send(400,{"error":str(error)[:250]})
-            except (urllib.error.URLError,TimeoutError) as error:
-                return self._send(502,{"error":"Local model unreachable: "+str(error)[:150]})
+            except (urllib.error.URLError,TimeoutError,socket.timeout) as error:
+                return self._send(502,{"error":"Local model unreachable or too slow: "+str(error)[:150]})
             except sqlite3.DatabaseError:
                 return self._send(500,{"error":"Database error"})
             except Exception as error:  # never drop the connection without an answer
@@ -1094,26 +1179,45 @@ class Server(ThreadingHTTPServer):
 def radio_ownership(path):
     """Hold an advisory cross-process lock for the entire radio-server life.
 
-    Jetson/Linux uses flock. A radio-enabled server refuses startup if the
-    active process already holds this lock. Other commands never take it.
+    Jetson/Linux uses flock; Windows uses an msvcrt byte-range lock. A radio-enabled server refuses
+    startup if another process already holds this lock. Other commands never take it.
     """
-    if os.name != "posix":
-        raise OSError("Radio bridge ownership lock requires a POSIX host")
-    import fcntl
     lock_path=Path(str(path)+".radio.lock")
-    fd=os.open(lock_path,os.O_CREAT|os.O_RDWR,0o600)
-    try:
-        os.fchmod(fd,0o600)
+    if os.name == "posix":
+        import fcntl
+        fd=os.open(lock_path,os.O_CREAT|os.O_RDWR,0o600)
         try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise OSError("Radio bridge already owned by another server") from None
-        try:
-            yield
+            os.fchmod(fd,0o600)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise OSError("Radio bridge already owned by another server") from None
+            try:
+                yield
+            finally:
+                fcntl.flock(fd,fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd,fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            os.close(fd)
+    elif os.name == "nt":
+        import msvcrt
+        fd=os.open(lock_path,os.O_CREAT|os.O_RDWR)
+        try:
+            try:
+                msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            except OSError:
+                raise OSError("Radio bridge already owned by another server") from None
+            try:
+                yield
+            finally:
+                os.lseek(fd,0,os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd,msvcrt.LK_UNLCK,1)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+    else:
+        raise OSError("Radio bridge ownership lock needs flock (Linux) or msvcrt (Windows)")
 
 
 def serve(app,host="127.0.0.1",port=8765):

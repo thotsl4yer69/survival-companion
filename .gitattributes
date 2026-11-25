@@ -1,0 +1,22 @@
+# SHA256SUMS and Vault manifests hash exact bytes, so text stays LF on every OS
+# (Git for Windows' default core.autocrlf=true otherwise rewrites every file on checkout).
+* text=auto eol=lf
+# cmd.exe needs CRLF in batch files.
+*.cmd text eol=crlf
+*.bat text eol=crlf
+# Binary data and CAD: never convert.
+*.png binary
+*.jpg binary
+*.ico binary
+*.stl binary
+*.3mf binary
+*.zip binary
+*.zst binary
+*.gz binary
+*.db binary
+*.sqlite3 binary
+*.pmtiles binary
+*.mbtiles binary
+*.gguf binary
+*.zim binary
+*.pbf binary

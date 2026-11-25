@@ -343,7 +343,7 @@ $('#knowledge-form').addEventListener('submit',async e=>{
   e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
   const btn=$('#ask-btn'),useModel=!!f.use_model;
   btn.disabled=true;btn.textContent=useModel?'Thinking…':'Searching…';
-  $('#knowledge-results').innerHTML=empty(useModel?'Searching the library, then asking the local model. On the Orin this can take up to a minute.':'Searching the library…');
+  $('#knowledge-results').innerHTML=empty(useModel?'Searching the library, then asking the local model. This takes under a minute on the Orin and can take a few minutes on a small GPU or CPU.':'Searching the library…');
   try { showAnswer(await api('ask','POST',{question:f.question,use_model:useModel})); }
   catch(err){$('#knowledge-results').innerHTML=empty(err.message);notice(err.message);}
   finally{btn.disabled=false;btn.textContent='Ask';}

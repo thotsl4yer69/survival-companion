@@ -875,6 +875,7 @@ class VerifyTests(ForgeCase):
         out = io.StringIO()
         forge.main(["env", str(self.vault.root), "--shell", "sh"], out=out)
         self.assertIn("OLLAMA_MODELS=", out.getvalue())
+        self.assertIn("OLLAMA_NO_CLOUD=1", out.getvalue())     # the Field stack never asks ollama.com for anything
         self.assertIn("kiwix-serve", out.getvalue())
         index = json.loads((self.vault.root / "vault.json").read_text())
         self.assertTrue(index["last_verify"]["ok"])
@@ -1278,7 +1279,7 @@ class LiveUpstreamTests(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("FORGE_TEST_OLLAMA_BIN"), "set FORGE_TEST_OLLAMA_BIN to an ollama binary")
     def test_f8_real_ollama_serves_forge_written_models(self):
         port = free_port()
-        env = dict(os.environ, OLLAMA_MODELS=str(self.root / "ai/ollama"), OLLAMA_NOPRUNE="1",
+        env = dict(os.environ, OLLAMA_MODELS=str(self.root / "ai/ollama"), OLLAMA_NOPRUNE="1", OLLAMA_NO_CLOUD="1",
                    OLLAMA_HOST=f"127.0.0.1:{port}")
         proc = subprocess.Popen([os.environ["FORGE_TEST_OLLAMA_BIN"], "serve"], env=env,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

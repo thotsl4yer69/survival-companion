@@ -1,4 +1,6 @@
-# BLACKBOX + GHOSTLINK v0.4.0
+# BLACKBOX + GHOSTLINK v0.4.1
+
+> **0.4.1** fixes the local assistant for thinking models such as Qwen3, lets the reference search take plain questions, and makes the whole suite pass on Windows. See [RELEASE_NOTES.md](RELEASE_NOTES.md). The v0.4.0 notes below still apply.
 
 **Offline-first survival operations gateway and printable field hardware.** A genuinely runnable local software release with optional hardware adapters; not a claim of a tested off-grid network. Built to run without internet access once installed and provisioned. The Python runtime core has **zero mandatory third-party dependencies**. Offline map *generation* requires Pillow and Osmium Tool on the build machine; local AI and encyclopaedia require separately installed native runtimes.
 
@@ -146,6 +148,17 @@ Documentation: [Home Assistant REST API](https://contributors.home-assistant.io/
 ## Offline AI and offline maps
 
 Deterministic local document search works without a model. For optional generative answers, an Ollama instance must already be installed and running on `127.0.0.1:11434` with a model that fits the device memory. Set `BLACKBOX_OLLAMA_MODEL` to a **locally installed** model name. The gateway never downloads a model automatically or makes cloud requests. It passes retrieved reference passages to the local model; model answers can be wrong.
+
+Model settings (optional, read at each question):
+
+| variable | default | meaning |
+|---|---|---|
+| `BLACKBOX_OLLAMA_NUM_PREDICT` | `2048` | output budget in tokens. Thinking models (Qwen3) spend part of it reasoning before they answer; if it runs out the reply says so instead of coming back blank |
+| `BLACKBOX_OLLAMA_NUM_CTX` | `8192` | context window: question, up to four reference passages, reasoning and answer |
+| `BLACKBOX_OLLAMA_TIMEOUT` | `600` | seconds to wait. A 4B model on a CPU or a small GPU can take several minutes |
+| `BLACKBOX_OLLAMA_THINK` | unset | `true`/`false`/`low`/`medium`/`high` passes Ollama's `think` option; unset leaves it to the model. Some thinking-only models ignore `false` |
+
+Search accepts plain questions: common words are dropped and documents are ranked by how many of the remaining terms they contain.
 
 For raster maps, supply a `.mbtiles` file compatible with the MBTiles SQLite schema, set `BLACKBOX_MBTILES=/absolute/path/to/map.mbtiles`, and restart. `metadata.format` must be `png`, `jpg`, `jpeg`, or `webp`. The waypoint screen provides a simple offline tile viewer centered on your first saved waypoint; no map data is bundled, and the viewer does not compute routes. Vector MBTiles and live navigation are not supported. Export saved waypoints as GPX or GeoJSON.
 
