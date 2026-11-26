@@ -59,7 +59,9 @@ def data_dirs() -> Tuple[Path, Path]:
         cache = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "BLACKBOX" / "runtime"
     else:
         cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "blackbox" / "runtime"
-    if os.name == "nt":
+    if os.environ.get("BLACKBOX_STATE_DIR"):     # logs, Ollama's home, kiwix library.xml, default database
+        state = Path(os.environ["BLACKBOX_STATE_DIR"])
+    elif os.name == "nt":
         state = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local") / "BLACKBOX"
     else:
         state = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "blackbox"

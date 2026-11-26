@@ -49,7 +49,7 @@ forge\forge.cmd index E:\BLACKBOX
 py -3 blackbox_up.py --vault E:\BLACKBOX --open
 ```
 
-This verifies and unpacks kiwix-serve and Ollama from the Vault's `runtimes\` folder into `%LOCALAPPDATA%\BLACKBOX`, starts them on 127.0.0.1 with the Vault models, starts BLACKBOX at http://127.0.0.1:8765 and opens it. If the Ollama desktop app is already running, BLACKBOX uses it; to make it see the Vault models, run the lines from `forge\forge.cmd env E:\BLACKBOX --shell setx` and restart Ollama. Ctrl+C stops everything.
+This verifies and unpacks kiwix-serve and Ollama from the Vault's `runtimes\` folder into `%LOCALAPPDATA%\BLACKBOX`, starts them on 127.0.0.1 with the Vault models, starts BLACKBOX at http://127.0.0.1:8765 and opens it. If the Ollama desktop app is already running, BLACKBOX uses it; to make it see the Vault models, run the lines from `forge\forge.cmd env E:\BLACKBOX --shell setx` and restart Ollama. Ctrl+C stops everything. To keep everything on one drive instead, set `BLACKBOX_RUNTIME_DIR` (unpacked runtimes) and `BLACKBOX_STATE_DIR` (logs, Ollama's private home, database) first.
 
 ## 2. Run on the Orin (JetPack 6)
 

@@ -14,6 +14,7 @@ import tarfile
 import tempfile
 import time
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -105,6 +106,10 @@ class UnpackTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "process groups are POSIX; Windows uses a job object")
 class ShutdownTests(unittest.TestCase):
+    def test_runtime_and_state_folders_can_be_moved(self):
+        with mock.patch.dict(os.environ, {"BLACKBOX_RUNTIME_DIR": "/x/runtime", "BLACKBOX_STATE_DIR": "/x/data"}):
+            self.assertEqual(blackbox_up.data_dirs(), (Path("/x/runtime"), Path("/x/data")))
+
     def test_vault_ollama_is_offline_and_isolated(self):
         tmp = Path(tempfile.mkdtemp(prefix="launcher-env-"))
         self.addCleanup(shutil.rmtree, tmp, True)
