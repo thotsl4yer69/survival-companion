@@ -42,7 +42,6 @@ RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 SAFE_CTYPE = re.compile(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:\s*;\s*[A-Za-z0-9_-]+=[A-Za-z0-9_.+\-\"]+)*")
 MAX_BODY = 65536
 MAX_DRAIN = 16 * MAX_BODY        # an oversized body up to this size is read and discarded so the client gets the 400
-OLLAMA_GENERATE = "http://127.0.0.1:11434/api/generate"   # loopback only, by design
 THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S)
 # Words that carry no search meaning in a question ("How do I make water safe to drink?" -> make water safe drink).
 STOPWORDS = frozenset("""a about after again all am an and any are as at be because been before being between both but by
@@ -706,10 +705,10 @@ class Blackbox:
                     "answer":"Search results from locally indexed reference files. No AI inference performed."}
         if not self.model:
             raise ValueError("Local Ollama model not configured; search works without it")
-        num_predict = env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
-        num_ctx = env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
-        timeout = env_int("BLACKBOX_OLLAMA_TIMEOUT", 600, 10, 7200)
-        think = env_think("BLACKBOX_OLLAMA_THINK")
+        num_predict = library.env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
+        num_ctx = library.env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
+        timeout = library.env_int("BLACKBOX_OLLAMA_TIMEOUT", 600, 10, 7200)
+        think = library.env_think("BLACKBOX_OLLAMA_THINK")
         context = '\n\n'.join(f'[{d["slug"]}] {d["body"][:1500]}' for d in docs[:4]) or "No matching local references."
         body = {"model":self.model,"stream":False,
                 "prompt":"You are an offline reference assistant. Only cite the supplied references. "
@@ -719,7 +718,7 @@ class Blackbox:
         if think is not None:
             body["think"] = think    # only when configured: models without thinking reject the field
         payload = json.dumps(body).encode()
-        req = urllib.request.Request(OLLAMA_GENERATE,data=payload,
+        req = urllib.request.Request(self.library.ollama.base+"/api/generate",data=payload,
                                      headers={"Content-Type":"application/json"})
         # A loopback target is not automatically proxy-safe; environment proxy
         # variables can forward the entire private prompt outside the machine.
@@ -748,33 +747,6 @@ class Blackbox:
             out["incomplete"] = True
             out["answer"] = answer[:8000] + f"\n\n[Cut off at the output limit of {num_predict} tokens.]"
         return out
-
-
-def env_int(name, default, low, high):
-    raw = os.environ.get(name, "").strip()
-    if not raw:
-        return default
-    try:
-        value = int(raw)
-    except ValueError:
-        raise ValueError(f"{name} must be a whole number") from None
-    if not low <= value <= high:
-        raise ValueError(f"{name} must be between {low} and {high}")
-    return value
-
-
-def env_think(name):
-    """None (leave it to the model), True/False, or a level for models that take one."""
-    raw = os.environ.get(name, "").strip().lower()
-    if not raw:
-        return None
-    if raw in ("1", "true", "yes", "on"):
-        return True
-    if raw in ("0", "false", "no", "off"):
-        return False
-    if raw in ("low", "medium", "high"):
-        return raw
-    raise ValueError(f"{name} must be true, false, low, medium or high")
 
 
 def handler_factory():

@@ -68,6 +68,35 @@ WORD = re.compile(r"[^\W_]+", re.UNICODE)
 NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
 REF = re.compile(r"\[\s*(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\s*\]")
 THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+THINK_OPEN = re.compile(r"<think>.*\Z", re.S | re.I)      # reasoning cut off before its closing tag
+
+
+def env_int(name: str, default: int, low: int, high: int) -> int:
+    """A whole-number setting from the environment, range-checked (ValueError names the setting)."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be a whole number") from None
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be between {low} and {high}")
+    return value
+
+
+def env_think(name: str):
+    """Ollama's `think` option from the environment: None (leave it to the model), True/False, or a level."""
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return None
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("low", "medium", "high"):
+        return raw
+    raise ValueError(f"{name} must be true, false, low, medium or high")
 
 
 class ServiceError(Exception):
@@ -747,19 +776,30 @@ class OllamaClient:
         return caps
 
     def chat(self, model: str, messages: List[dict], *, options: Optional[dict] = None,
-             timeout: Optional[float] = None) -> Tuple[str, dict]:
-        body = {"model": model, "messages": messages, "stream": False, "think": False, "keep_alive": "30m",
+             timeout: Optional[float] = None, think=None) -> Tuple[str, dict]:
+        """Answer text with the model's reasoning removed, and generation stats (incl. done_reason).
+
+        think=None leaves reasoning to the model: Ollama then returns it apart from the answer, in
+        message.thinking. Forcing False is faster on hybrid models, but Qwen3's thinking-only builds (the
+        Vault's qwen3:4b) ignore it and reason inside the answer text, which then fails every citation
+        check, so it is opt-in (BLACKBOX_OLLAMA_THINK=false).
+        """
+        body = {"model": model, "messages": messages, "stream": False, "keep_alive": "30m",
                 "options": options or {}}
+        if think is not None:
+            body["think"] = think
         status, data = self._post("/api/chat", body, timeout or self.timeout)
-        if status == 400 and "think" in str(data.get("error", "")).lower():
+        if status == 400 and "think" in body and "think" in str(data.get("error", "")).lower():
             body.pop("think")    # models without a thinking mode reject the flag on some Ollama versions
             status, data = self._post("/api/chat", body, timeout or self.timeout)
         if status != 200:
             raise ServiceError(f"Ollama chat failed (HTTP {status}): {str(data.get('error', ''))[:200]}")
         message = data.get("message") if isinstance(data.get("message"), dict) else {}
-        content = THINK.sub("", str(message.get("content", ""))).strip()
+        content = THINK_OPEN.sub("", THINK.sub("", str(message.get("content", "")))).strip()
         stats = {k: data.get(k) for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count",
                                            "eval_duration") if isinstance(data.get(k), (int, float))}
+        stats["done_reason"] = str(data.get("done_reason") or "")
+        stats["thinking_chars"] = len(str(message.get("thinking") or ""))
         return content, stats
 
     def embed(self, model: str, inputs: List[str], timeout: float = 60) -> List[List[float]]:
@@ -1074,7 +1114,9 @@ class Library:
         self.local_search = local_search
         self.slots = threading.BoundedSemaphore(max_concurrent)
         self.model_budget = model_budget_bytes()
-        self.answer_timeout = float(os.environ.get("BLACKBOX_ANSWER_TIMEOUT") or 180)
+        # None: BLACKBOX_OLLAMA_TIMEOUT (or the older BLACKBOX_ANSWER_TIMEOUT) at each question, default 600 s.
+        # A 4B thinking model on a small GPU or a CPU can need several minutes.
+        self.answer_timeout: Optional[float] = None
         self._status: Optional[dict] = None
         self._status_at = 0.0
         self._status_lock = threading.Lock()
@@ -1294,22 +1336,37 @@ class Library:
                     result["notes"].append("No local chat model is installed in Ollama.")
             if chat:
                 started = time.monotonic()
+                num_predict = env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
+                num_ctx = env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
+                think = env_think("BLACKBOX_OLLAMA_THINK")
+                timeout = self.answer_timeout or env_int(
+                    "BLACKBOX_OLLAMA_TIMEOUT", env_int("BLACKBOX_ANSWER_TIMEOUT", 600, 10, 7200), 10, 7200)
                 context = "\n\n".join(f"[{i}] {p.label()}\n{p.text}" for i, p in enumerate(passages, 1))
                 try:
                     content, stats = self.ollama.chat(chat, [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": f"Sources:\n{context}\n\nQuestion: {question}"}],
-                        options={"temperature": 0.2, "num_ctx": 8192, "num_predict": 512},
-                        timeout=self.answer_timeout)
+                        options={"temperature": 0.2, "num_ctx": num_ctx, "num_predict": num_predict},
+                        timeout=timeout, think=think)
                 except ServiceError as err:
                     content, stats = "", {}
                     result["notes"].append(f"Local model failed: {err}")
                 result["generation"] = dict(stats, ms=int((time.monotonic() - started) * 1000))
                 content = content[:MAX_ANSWER_CHARS]
+                cut_off = stats.get("done_reason") == "length"
                 if not content:
-                    if not any("failed" in n for n in result["notes"]):
+                    if cut_off:
+                        result["notes"].append(
+                            f"The local model ({chat}) used its whole output budget "
+                            f"({stats.get('eval_count', num_predict)} tokens) reasoning before it answered. Raise "
+                            f"BLACKBOX_OLLAMA_NUM_PREDICT (now {num_predict}) or set BLACKBOX_OLLAMA_MODEL to a model "
+                            "without a thinking phase. The closest passages are quoted instead.")
+                    elif not any("failed" in n for n in result["notes"]):
                         result["notes"].append(f"The local model ({chat}) returned an empty answer.")
                 else:
+                    if cut_off:
+                        result["notes"].append(f"The answer was cut off at the output limit ({num_predict} tokens); "
+                                               "raise BLACKBOX_OLLAMA_NUM_PREDICT for longer answers.")
                     sentences, checks = check_answer(content, passages)
                     verdict, reason = judge_answer(sentences, checks)
                     if verdict == "refused":

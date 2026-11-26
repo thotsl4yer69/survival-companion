@@ -1897,7 +1897,7 @@ SECTIONS = {
                "local-prints", "armory", "Operator 3D-print files"),
 }
 PIP_HINT = ("install them with: py -3 -m pip install --user libzim pypdf (Windows) or "
-            "python3 -m pip install --user libzim pypdf (Linux); libzim wheels need Python 3.11+")
+            "python3 -m pip install --user libzim pypdf (Linux); libzim 3.7 or newer")
 
 
 def _item_of(vault: "Vault", rel: str) -> Optional[str]:
@@ -2210,8 +2210,10 @@ def _index_zim(db, vault: "Vault", rel: str, fingerprint: str, reader, pypdf, ou
     titles = _zimgit_titles(archive)
     docs = passages = skipped = 0
     last = time.monotonic()
+    # libzim 4.x: get_entry_by_id; older 3.x builds (3.7.0 is the newest for Python 3.9) name it _get_entry_by_id
+    entry_by_id = getattr(archive, "get_entry_by_id", None) or archive._get_entry_by_id
     for number in range(archive.entry_count):
-        entry = archive.get_entry_by_id(number)
+        entry = entry_by_id(number)
         if entry.is_redirect:
             continue
         item = entry.get_item()

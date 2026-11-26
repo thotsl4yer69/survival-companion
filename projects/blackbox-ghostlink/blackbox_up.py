@@ -262,6 +262,19 @@ def unpack(vault: Vault, rel: str, rec: dict, cache: Path, into: Optional[Path] 
     return dest
 
 
+def ollama_env(base_env: dict, models: Path, state: Path, port: int) -> dict:
+    """Environment for the Vault's own Ollama: Vault models, loopback only, no cloud, its own home.
+
+    OLLAMA_NO_CLOUD: Ollama 0.40 otherwise fetches a cloud model list from ollama.com at start and every few
+    hours. The private home keeps its key and caches out of the user's own ~/.ollama (Ollama reads HOME on
+    Linux and USERPROFILE on Windows).
+    """
+    home = state / "ollama-home"
+    home.mkdir(parents=True, exist_ok=True)
+    return dict(base_env, OLLAMA_MODELS=str(models), OLLAMA_NOPRUNE="1", OLLAMA_NO_CLOUD="1",
+                OLLAMA_HOST=f"127.0.0.1:{port}", OLLAMA_KEEP_ALIVE="30m", HOME=str(home), USERPROFILE=str(home))
+
+
 def find_binary(base: Path, name: str) -> Optional[Path]:
     exe = name + (".exe" if os.name == "nt" else "")
     hits = sorted((p for p in base.rglob(exe) if p.is_file()), key=lambda p: len(p.parts))
@@ -501,8 +514,7 @@ def build_plan(args, vault: Optional[Vault], cache: Path, state: Path) -> Tuple[
             if not binary and shutil.which("ollama"):
                 binary = Path(shutil.which("ollama"))
             if binary:
-                env = dict(base_env, OLLAMA_MODELS=str(vault.path("ai/ollama")), OLLAMA_NOPRUNE="1",
-                           OLLAMA_HOST=f"127.0.0.1:{args.ollama_port}", OLLAMA_KEEP_ALIVE="30m")
+                env = ollama_env(base_env, vault.path("ai/ollama"), state, args.ollama_port)
                 services.append(Service("ollama", [str(binary), "serve"], env, ollama_url + "/api/version",
                                         logs / "ollama.log", args.timeout))
                 notes.append(f"Ollama will load models from {vault.path('ai/ollama')} on {ollama_url}")

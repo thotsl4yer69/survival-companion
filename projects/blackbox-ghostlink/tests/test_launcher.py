@@ -105,6 +105,20 @@ class UnpackTests(unittest.TestCase):
 
 @unittest.skipUnless(os.name == "posix", "process groups are POSIX; Windows uses a job object")
 class ShutdownTests(unittest.TestCase):
+    def test_vault_ollama_is_offline_and_isolated(self):
+        tmp = Path(tempfile.mkdtemp(prefix="launcher-env-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = tmp / "state"
+        env = blackbox_up.ollama_env({"PATH": "x", "HOME": "/home/me", "USERPROFILE": r"C:\Users\me"},
+                                     Path("/vault/ai/ollama"), state, 11999)
+        self.assertEqual(env["OLLAMA_NO_CLOUD"], "1")            # no cloud model list from ollama.com
+        self.assertEqual(env["OLLAMA_HOST"], "127.0.0.1:11999")
+        self.assertEqual((env["OLLAMA_MODELS"], env["OLLAMA_NOPRUNE"]), (str(Path("/vault/ai/ollama")), "1"))
+        self.assertEqual(env["HOME"], env["USERPROFILE"])         # never the user's own ~/.ollama
+        self.assertEqual(Path(env["HOME"]), state / "ollama-home")
+        self.assertTrue((state / "ollama-home").is_dir())
+        self.assertEqual(env["PATH"], "x")
+
     def test_stop_kills_grandchildren(self):
         tmp = Path(tempfile.mkdtemp(prefix="launcher-stop-"))
         try:

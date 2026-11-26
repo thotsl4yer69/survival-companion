@@ -1,12 +1,24 @@
-# BLACKBOX + GHOSTLINK v0.4.1 — assistant and Windows fixes
+# BLACKBOX + GHOSTLINK v0.5.0 — unreleased (branch `forge-v0.5`)
 
-**Local assistant**
+**New**
+- **FORGE** (S1): builds a verified, resumable Vault on the Windows desktop; see `forge/README.md`.
+- **Cited answers from the offline library** (S2, `library.py`): kiwix-serve full-text search over the Vault's ZIMs plus `forge index` for PDFs and your own documents. Answers come from a local model and are checked sentence by sentence against their sources; when they fail, the best passages are quoted instead. Signed source links open the cited article. `blackbox_up.py` verifies and starts kiwix-serve, Ollama and the app from the Vault on Windows or the Orin.
+- **ARMORY** (S3, `armory/`): 13 parametric survival parts with OrcaSlicer profiles for the Flashforge AD5M and Anycubic Kobra S1, and custom sizes rendered on demand.
+- **Offline vector maps** (S4): PMTiles extracts from Forge, MapLibre map panel with waypoints and click-to-pick. Everything is served from the Vault.
+
+S2–S4 were rebuilt from the 2026-11-25 session's recorded edits; see the commit message of `b3aacd5`.
+
+**Thinking models in cited answers**
+- The library no longer forces `think: false`. The Vault's `qwen3:4b` is a thinking-only build that ignores it and reasoned inside the answer, which then failed the citation checks. Reasoning is now left to the model and kept apart from the answer (also cut-off `<think>` blocks). The same budget settings as below apply. A reply that used its whole budget reasoning says so and quotes the passages instead.
+- `blackbox_up.py` starts the Vault's Ollama with `OLLAMA_NO_CLOUD=1` and its own home folder, so it never contacts ollama.com and never touches the user's `~/.ollama`.
+
+**Local assistant (`/api/assistant`, first fixed as 0.4.1)**
 - Thinking models (Qwen3, the Vault's default) now get a real output budget: `num_predict` 2048 instead of 400, an 8192-token context and a 600 s timeout, all adjustable (`BLACKBOX_OLLAMA_NUM_PREDICT`, `_NUM_CTX`, `_TIMEOUT`, `_THINK`; see README). In 0.4.0 Qwen3 spent all 400 tokens reasoning, so every answer came back blank.
 - Reasoning is kept out of the answer (Ollama's `thinking` field, or inline `<think>` blocks). A reply that ran out of budget is marked incomplete and says which setting to raise, instead of being blank.
 - Reference search takes plain questions. 0.4.0 required every word ("how", "do", "I"…) to appear, so "How do I make water safe to drink?" found nothing. Stop words are now dropped, the remaining terms are OR-ed and ranked (bm25), 3+ letter terms match as prefixes, and questions up to the assistant's 500-character limit are accepted (search alone allowed 120).
 - The browser shows that the model is working and blocks double submits. Timeouts report "unreachable or too slow" (also Python 3.9 `socket.timeout`).
 
-**Windows (all 17 failing tests now pass on Windows)**
+**Windows (the 17 v0.4.0 tests that failed on Windows now pass there)**
 - `offline/prepare.py`: nested asset names were all rejected on Windows (`str(Path('a/b'))` is `a\b`). Names are now checked as POSIX paths; drive-style names (`C:x`) are rejected.
 - `offline/render_map.py` and `validate_map`: SQLite handles are closed before renaming or deleting (Windows locks open files).
 - MBTiles are opened through `Path.as_uri()`, which is correct for Windows drive paths.
@@ -15,7 +27,7 @@
 - Test portability: backup check without reopening an open temporary file; radio lock tests run on Windows.
 - Repository `.gitattributes`: LF for everything (CRLF for `.cmd`/`.bat`), so a Windows clone no longer fails `tools/verify_integrity.py`.
 
-Forge (S1) is unchanged. Physical hardware and RF operation remain unverified.
+Physical hardware and RF operation remain unverified.
 
 ---
 

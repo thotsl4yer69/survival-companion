@@ -143,6 +143,8 @@ class FakeKiwix(http.server.BaseHTTPRequestHandler):
 
 class FakeOllama(http.server.BaseHTTPRequestHandler):
     reply = "Boil water at a rolling boil for 1 minute to kill Giardia [1]."
+    thinking = ""
+    done_reason = "stop"
     reject_think = False
     chats: list = []
     models = [{"name": "qwen3:4b", "size": 2500000000, "details": {"family": "qwen3"}},
@@ -180,7 +182,10 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             FakeOllama.chats.append(body)
             if FakeOllama.reject_think and "think" in body:
                 return self._json(400, {"error": f'"{body["model"]}" does not support thinking'})
-            return self._json(200, {"message": {"role": "assistant", "content": FakeOllama.reply}, "done": True,
+            message = {"role": "assistant", "content": FakeOllama.reply}
+            if FakeOllama.thinking:
+                message["thinking"] = FakeOllama.thinking
+            return self._json(200, {"message": message, "done": True, "done_reason": FakeOllama.done_reason,
                                     "eval_count": 20, "prompt_eval_count": 300, "total_duration": 1000})
         self._json(404, {"error": "not found"})
 
@@ -406,6 +411,8 @@ class FakeServiceCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.vault = build_vault(self.tmp)
         FakeOllama.reply = "Boil water at a rolling boil for 1 minute to kill Giardia [1]."
+        FakeOllama.thinking = ""
+        FakeOllama.done_reason = "stop"
         FakeOllama.reject_think = False
         FakeOllama.chats = []
 
@@ -453,7 +460,8 @@ class LibraryTests(FakeServiceCase):
         self.assertEqual(r["model"], "qwen3:4b")
         self.assertTrue(r["sentences"][0]["refs"])
         chat = FakeOllama.chats[-1]
-        self.assertIs(chat["think"], False)
+        self.assertNotIn("think", chat)           # left to the model: thinking-only Qwen3 ignores False
+        self.assertEqual((chat["options"]["num_predict"], chat["options"]["num_ctx"]), (2048, 8192))
         self.assertIn("[1]", chat["messages"][1]["content"])
 
     def test_uncited_model_answer_falls_back(self):
@@ -484,9 +492,47 @@ class LibraryTests(FakeServiceCase):
 
     def test_think_flag_retry(self):
         FakeOllama.reject_think = True
+        with mock.patch.dict(os.environ, {"BLACKBOX_OLLAMA_THINK": "false"}):
+            r = self.lib().ask("How do I kill Giardia in water?")
+        self.assertEqual(r["mode"], "model")
+        self.assertIs(FakeOllama.chats[-2]["think"], False)
+        self.assertNotIn("think", FakeOllama.chats[-1])
+
+    def test_model_settings_from_environment(self):
+        env = {"BLACKBOX_OLLAMA_THINK": "false", "BLACKBOX_OLLAMA_NUM_PREDICT": "777", "BLACKBOX_OLLAMA_NUM_CTX": "4096"}
+        with mock.patch.dict(os.environ, env):
+            self.lib().ask("How do I kill Giardia in water?")
+        chat = FakeOllama.chats[-1]
+        self.assertIs(chat["think"], False)
+        self.assertEqual((chat["options"]["num_predict"], chat["options"]["num_ctx"]), (777, 4096))
+        for bad in ({"BLACKBOX_OLLAMA_NUM_PREDICT": "lots"}, {"BLACKBOX_OLLAMA_THINK": "maybe"},
+                    {"BLACKBOX_OLLAMA_TIMEOUT": "0"}):
+            with self.subTest(env=bad), mock.patch.dict(os.environ, bad), self.assertRaises(ValueError):
+                self.lib().ask("How do I kill Giardia in water?")
+
+    def test_budget_spent_reasoning_is_explained_and_passages_quoted(self):
+        FakeOllama.reply, FakeOllama.thinking, FakeOllama.done_reason = "", "Hmm. " * 300, "length"
+        r = self.lib().ask("How do I kill Giardia in water?")
+        self.assertEqual(r["mode"], "extractive")
+        self.assertTrue(any("BLACKBOX_OLLAMA_NUM_PREDICT" in n and "reasoning" in n for n in r["notes"]), r["notes"])
+        self.assertEqual(r["generation"]["done_reason"], "length")
+        self.assertTrue(r["generation"]["thinking_chars"] > 0)
+
+    def test_think_blocks_removed_closed_or_cut_off(self):
+        FakeOllama.reply = "<think>The user wants Giardia advice.</think>Boil water for 1 minute [1]."
         r = self.lib().ask("How do I kill Giardia in water?")
         self.assertEqual(r["mode"], "model")
-        self.assertNotIn("think", FakeOllama.chats[-1])
+        self.assertNotIn("think", r["answer"].lower())
+        FakeOllama.reply, FakeOllama.done_reason = "<think>Never closed because the budget ran out", "length"
+        r = self.lib().ask("How do I kill Giardia in water?")
+        self.assertEqual(r["mode"], "extractive")
+        self.assertTrue(any("reasoning" in n for n in r["notes"]), r["notes"])
+
+    def test_cut_off_answer_is_noted(self):
+        FakeOllama.reply, FakeOllama.done_reason = "Boil water for 1 minute [1].", "length"
+        r = self.lib().ask("How do I kill Giardia in water?")
+        self.assertEqual(r["mode"], "model")
+        self.assertTrue(any("cut off" in n for n in r["notes"]), r["notes"])
 
     def test_ollama_down(self):
         r = self.lib(ollama_url=dead_url()).ask("How do I kill Giardia in water?")

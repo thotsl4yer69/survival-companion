@@ -42,5 +42,6 @@ Independent review (Phase 5): 1 high, 6 medium and 9 low defects found, **all fi
 - 2026-11-24: owner approved `TARGET.md` (S1 to S6) and pushing to branch `forge-v0.5` (public for now; the owner may make the repo private later).
 - 2026-11-26: owner approved fixing the app and the Windows defects on `forge-v0.5` (0.4.1: assistant budget for thinking models, question search, 17 Windows test failures, `.gitattributes`; full suite now on Windows in CI).
 - Still open: merging to `main` and cutting a release ZIP (needs the `offline/catalog.json` Ollama fix; `blackbox-ghostlink-ci.yml` on `main` still checks parity with the v0.4.0 ZIP).
-- Lost work: the S2 knowledge, S3 ARMORY and S4 maps builds from the 2026-11-24/25 session were never pushed and are not on any branch.
+- 2026-11-26: the S2 knowledge, S3 ARMORY and S4 maps work from the 2026-11-24/25 session, never pushed, was rebuilt by replaying that session's recorded edits (commit `b3aacd5`; every patch assert passed). The suite passes, and the cited-answer path now handles thinking models.
+- S4 maps: the map panel and `tests/browser_map.py` (M4) are in, but that test has not yet passed on real hardware. S5 (Meshtastic AI gateway) and S6 (power testing) have not been started.
 - Next slice: S2 FIELD-KNOWLEDGE. Planned route: Kiwix search for HTML ZIMs plus a Forge-built PDF text index for zimgit-style collections (REGISTER S2-K2).
