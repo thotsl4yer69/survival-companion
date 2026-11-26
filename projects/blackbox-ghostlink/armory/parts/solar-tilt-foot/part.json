@@ -1,0 +1,44 @@
+{
+  "id": "solar-tilt-foot",
+  "title": "Solar panel tilt foot",
+  "category": "power",
+  "description": "Wedge that props a framed solar panel at a fixed angle. In Victoria (about 37 degrees south), a tilt of about 35 to 40 degrees suits all-year use.",
+  "scad": "part.scad",
+  "params": {
+    "angle": {
+      "label": "Tilt angle",
+      "unit": "degrees",
+      "default": 37,
+      "min": 10,
+      "max": 60,
+      "step": 1,
+      "type": "number"
+    },
+    "frame_t": {
+      "label": "Panel frame lip thickness",
+      "unit": "mm",
+      "default": 35,
+      "min": 20,
+      "max": 50,
+      "step": 1,
+      "type": "number"
+    },
+    "width": {
+      "label": "Foot width",
+      "unit": "mm",
+      "default": 30,
+      "min": 15,
+      "max": 60,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print on its side as modelled. Use 4 feet per panel and peg or ballast them against wind."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

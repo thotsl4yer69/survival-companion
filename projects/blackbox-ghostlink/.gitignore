@@ -17,3 +17,7 @@ offline_assets/
 *.tar
 *.partial
 asset-manifest.json
+# Tracked despite the patterns above: ARMORY parts are source (the root .gitignore's Python "parts/"
+# would hide them), and the vendored map glyphs are small font files, not OSM extracts.
+!armory/parts/
+!vendor/fonts/**/*.pbf

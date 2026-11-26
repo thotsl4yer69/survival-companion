@@ -1,0 +1,44 @@
+{
+  "id": "pipe-clip",
+  "title": "Pipe and hose clip",
+  "category": "water",
+  "description": "Snap-in clip that fixes a pipe, hose or cable bundle to a wall or post with one screw.",
+  "scad": "part.scad",
+  "params": {
+    "pipe_d": {
+      "label": "Pipe outer diameter",
+      "unit": "mm",
+      "default": 20,
+      "min": 6,
+      "max": 50,
+      "step": 0.5,
+      "type": "number"
+    },
+    "width": {
+      "label": "Clip width",
+      "unit": "mm",
+      "default": 12,
+      "min": 6,
+      "max": 30,
+      "step": 1,
+      "type": "number"
+    },
+    "screw_d": {
+      "label": "Screw diameter",
+      "unit": "mm",
+      "default": 4,
+      "min": 2.5,
+      "max": 6,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print standing on its side as modelled; the screw hole bridges without supports."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

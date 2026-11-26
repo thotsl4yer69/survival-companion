@@ -1,0 +1,53 @@
+{
+  "id": "control-knob",
+  "title": "Replacement knob",
+  "category": "repair",
+  "description": "Knurled knob for D-shaft or round potentiometers, radios, stoves and valves. Measure the shaft first.",
+  "scad": "part.scad",
+  "params": {
+    "shaft_d": {
+      "label": "Shaft diameter",
+      "unit": "mm",
+      "default": 6,
+      "min": 3,
+      "max": 12,
+      "step": 0.1,
+      "type": "number"
+    },
+    "flat": {
+      "label": "D-flat depth (0 for round)",
+      "unit": "mm",
+      "default": 1.5,
+      "min": 0,
+      "max": 3,
+      "step": 0.1,
+      "type": "number"
+    },
+    "knob_d": {
+      "label": "Knob diameter",
+      "unit": "mm",
+      "default": 28,
+      "min": 12,
+      "max": 60,
+      "step": 1,
+      "type": "number"
+    },
+    "height": {
+      "label": "Knob height",
+      "unit": "mm",
+      "default": 16,
+      "min": 8,
+      "max": 30,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PLA",
+    "notes": "Print face down. Bore is 0.15 mm oversize for a press fit; adjust shaft_d to tune."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

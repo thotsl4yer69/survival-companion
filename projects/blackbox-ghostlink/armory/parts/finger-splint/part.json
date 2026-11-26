@@ -1,0 +1,35 @@
+{
+  "id": "finger-splint",
+  "title": "Finger splint",
+  "category": "first-aid",
+  "description": "Open-backed finger splint shell with ventilation slots, for immobilising a finger until proper care is available. Pad it and tape it in place.",
+  "scad": "part.scad",
+  "params": {
+    "finger_d": {
+      "label": "Finger diameter at the joint",
+      "unit": "mm",
+      "default": 19,
+      "min": 12,
+      "max": 28,
+      "step": 0.5,
+      "type": "number"
+    },
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 45,
+      "min": 25,
+      "max": 70,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Improvised first aid only, not a medical device. Measure the finger and add padding. Print upright."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}
