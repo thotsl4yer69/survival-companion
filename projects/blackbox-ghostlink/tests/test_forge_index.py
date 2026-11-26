@@ -133,6 +133,10 @@ class IndexCase(unittest.TestCase):
     def verify_strict(self):
         return self.run_forge("verify", str(self.vault.root), "--strict")
 
+    def assertVerifyPass(self):
+        code, out = self.verify_strict()
+        self.assertEqual(code, 0, out)        # show what verify found, not just "1 != 0"
+
 
 class IndexTests(IndexCase):
     @needs_zim
@@ -156,7 +160,7 @@ class IndexTests(IndexCase):
         self.assertEqual((hit.ref["kind"], hit.ref["path"], hit.page), ("file", "docs/generator.pdf", 2))
         hit = idx.search(["repeater"])[0]
         self.assertEqual((hit.title, hit.page), ("Radio plan", None))
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
         manifest = (self.vault.root / "MANIFEST.sha256").read_text()
         self.assertIn("  " + forge.DOC_INDEX_REL + "\n", manifest)
         provenance = (self.vault.root / "PROVENANCE.tsv").read_text()
@@ -191,7 +195,7 @@ class IndexTests(IndexCase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.index().search(["chimney"]), [])
         self.assertTrue(self.index().search(["giardia"]))
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
 
     @needs_zim
     def test_interrupted_build_keeps_previous_index(self):
@@ -242,7 +246,7 @@ class IndexTests(IndexCase):
         code, out = self.run_forge("index", str(self.vault.root))
         self.assertEqual(code, 0, out)
         self.assertTrue(self.index().search(["hamster"]))
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
 
     @needs_zim
     def test_damaged_index_is_reported_and_rebuilt(self):
@@ -260,7 +264,7 @@ class IndexTests(IndexCase):
         code, out = self.run_forge("index", str(self.vault.root))
         self.assertEqual(code, 0, out)
         self.assertIn("does not match vault.json", out)
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
 
     @needs_pdf
     def test_missing_libzim_and_docs_only(self):
@@ -340,7 +344,7 @@ class IndexTests(IndexCase):
         self.assertEqual(code, 0, out)
         self.assertIn("interrupted run", out)
         self.assertIn("up to date", out)                            # adopted, not rebuilt
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
         self.assertNotIn("pending_index", json.loads((self.vault.root / "vault.json").read_text()))
 
     @needs_pdf
@@ -401,7 +405,7 @@ class AddRemoveTests(IndexCase):
         code, out = self.run_forge("add", str(self.vault.root), str(path), "--replace")
         self.assertEqual(code, 0, out)
         self.assertEqual(forge.os_path(self.vault.root, "docs/a.txt").read_bytes(), b"two")
-        self.assertEqual(self.verify_strict()[0], 0)
+        self.assertVerifyPass()
 
     def test_rejects_unsafe_names_and_case_collisions(self):
         self.run_forge("add", str(self.vault.root), str(self.doc("Plan.md", b"# p\n")))

@@ -81,7 +81,8 @@ class UnpackTests(unittest.TestCase):
         vault = self.tmp / "V"
         (vault / "runtimes" / "linux-amd64").mkdir(parents=True)
         archive = vault / "runtimes" / "linux-amd64" / "kiwix-tools_linux-x86_64-9.tar.gz"
-        tar_with(archive, [("kiwix-tools/kiwix-serve", "file", b"#!/bin/sh\necho hi\n")])
+        exe = "kiwix-serve" + (".exe" if os.name == "nt" else "")      # find_binary looks for the native name
+        tar_with(archive, [("kiwix-tools/" + exe, "file", b"#!/bin/sh\necho hi\n")])
         import hashlib
         data = archive.read_bytes()
         rec = {"path": "runtimes/linux-amd64/" + archive.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
