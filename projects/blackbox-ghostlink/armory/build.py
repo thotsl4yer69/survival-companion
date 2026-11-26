@@ -342,6 +342,45 @@ def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 2
 
 # --------------------------------------------------------------------------- slicing
 
+# OrcaSlicer before 2.5 has no --export-statistics (2.3.1: "Invalid option --export-statistics"); the same
+# figures are in the G-code comments. Remembered per slicer path so it is only tried once.
+_NO_STATISTICS_FLAG: set = set()
+_GCODE_STATS = {
+    "time": re.compile(r"^; estimated printing time \(normal mode\) = (.+)$", re.M),
+    "weight": re.compile(r"^; total filament used \[g\] = ([\d.]+)|^; filament used \[g\] = ([\d.,\s]+)$", re.M),
+    "length": re.compile(r"^; filament used \[mm\] = ([\d.,\s]+)$", re.M),
+    "layers": re.compile(r"^; total layers count = (\d+)|^; total layer number: (\d+)", re.M),
+}
+
+
+def duration_s(text: str) -> float:
+    """'1d 2h 26m 21s' (any subset) -> seconds."""
+    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", text)
+    if not parts:
+        raise ValueError(f"no duration in {text!r}")
+    return sum(float(n) * units[u] for n, u in parts)
+
+
+def gcode_stats(gcode_text: str) -> dict:
+    """Print time, filament weight/length and layers from OrcaSlicer's G-code comments."""
+    out: dict = {}
+    m = _GCODE_STATS["time"].search(gcode_text)
+    if m:
+        out["time"] = duration_s(m.group(1))
+    m = _GCODE_STATS["weight"].search(gcode_text)
+    if m:
+        out["weight"] = float(m.group(1)) if m.group(1) is not None else \
+            sum(float(x) for x in re.split(r"[,\s]+", m.group(2).strip()) if x)
+    m = _GCODE_STATS["length"].search(gcode_text)
+    if m:
+        out["filaments"] = [{"length": float(x)} for x in re.split(r"[,\s]+", m.group(1).strip()) if x]
+    m = _GCODE_STATS["layers"].search(gcode_text)
+    if m:
+        out["layer_count"] = int(m.group(1) or m.group(2))
+    return out
+
+
 def slice_stl(stl: Path, printer: str, material: str, out_gcode: Path, *, orca: Optional[str] = None,
               timeout: int = SLICE_TIMEOUT) -> dict:
     """Slice with OrcaSlicer using the vendored profiles. Returns print time, filament use and the G-code path."""
@@ -359,7 +398,14 @@ def slice_stl(stl: Path, printer: str, material: str, out_gcode: Path, *, orca: 
         argv = [tool, "--load-settings", f"{folder / 'machine.json'};{folder / 'process.json'}",
                 "--load-filaments", str(folder / f"filament-{material}.json"), "--arrange", "1", "--orient", "0",
                 "--slice", "0", "--export-statistics", "--outputdir", tmp, str(stl)]
+        if tool in _NO_STATISTICS_FLAG:
+            argv.remove("--export-statistics")
         result = _run(argv, timeout, "OrcaSlicer")
+        if result.returncode != 0 and "--export-statistics" in argv and \
+                "export-statistics" in (result.stderr or "") + (result.stdout or ""):
+            _NO_STATISTICS_FLAG.add(tool)
+            argv.remove("--export-statistics")
+            result = _run(argv, timeout, "OrcaSlicer")
         gcode = Path(tmp) / "plate_1.gcode"
         status = {}
         with contextlib.suppress(OSError, ValueError):
@@ -372,7 +418,11 @@ def slice_stl(stl: Path, printer: str, material: str, out_gcode: Path, *, orca: 
             stats = json.loads((Path(tmp) / "plate_1.statistics.json").read_text(encoding="utf-8"))["summary"]
         out_gcode.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(gcode, out_gcode)
-    head = out_gcode.read_text(errors="replace")[-40000:]
+    text = out_gcode.read_text(errors="replace")
+    head = text[-40000:]
+    if not stats.get("time"):
+        with contextlib.suppress(ValueError):
+            stats = {**gcode_stats(text[:60000] + "\n" + text[-600000:]), **{k: v for k, v in stats.items() if v}}
     model = re.search(r"^; printer_model = (.+)$", head, re.M)
     return {"printer": printer, "material": material, "gcode": out_gcode.name,
             "time_s": round(float(stats.get("time", 0)), 1), "weight_g": round(float(stats.get("weight", 0)), 2),

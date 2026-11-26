@@ -110,8 +110,14 @@ class IndexCase(unittest.TestCase):
     def track_zim(self, name="water_en_2026-11.zim", pdfs=None, database=True):
         rel = f"knowledge/zim/{name}"
         path = forge.os_path(self.vault.root, rel)
-        write_zim(path, pdfs or {"Water (1).pdf": ("Purifying Water During an Emergency", WATER_PDF),
-                                  "Water (2).pdf": ("Giardia: Drinking Water Factsheet", GIARDIA_PDF)}, database)
+        # Build outside the Vault and move the finished file in, as a download would arrive: on Windows libzim's
+        # writer leaves its full-text index temp files (*.zim_fulltext.idx, *.idx.tmp/) next to the output.
+        scratch = Path(tempfile.mkdtemp(prefix="zim-build-"))
+        self.addCleanup(shutil.rmtree, scratch, True)
+        write_zim(scratch / name, pdfs or {"Water (1).pdf": ("Purifying Water During an Emergency", WATER_PDF),
+                                           "Water (2).pdf": ("Giardia: Drinking Water Factsheet", GIARDIA_PDF)}, database)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(scratch / name), str(path))
         vault = forge.Vault.open(self.vault.root)
         data = path.read_bytes()
         vault.record_item("zim-" + name.split("_")[0], {

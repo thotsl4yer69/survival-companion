@@ -434,9 +434,20 @@ class LibraryTests(FakeServiceCase):
         self.assertEqual((s["ollama"]["chat_model"], s["ollama"]["embed_model"]), ("qwen3:4b", "all-minilm:22m"))
 
     def test_status_everything_down(self):
+        started = time.monotonic()
         s = library.Library(vault=str(self.tmp / "missing"), kiwix_url=dead_url(), ollama_url=dead_url()).status()
+        # quick even on Windows, where a closed loopback port used to cost ~2 s per probe
+        self.assertLess(time.monotonic() - started, 2.0)
         self.assertFalse(s["vault"]["present"] or s["kiwix"]["reachable"] or s["documents"]["present"]
                          or s["ollama"]["reachable"])
+
+    def test_dead_loopback_service_fails_fast(self):
+        started = time.monotonic()
+        with self.assertRaisesRegex(library.ServiceError, "unreachable"):
+            library.http_request(dead_url() + "/api/tags", timeout=10)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertIsNone(library.loopback_closed("http://192.168.1.10:1/x"))     # not loopback: not probed
+        self.assertIsNone(library.loopback_closed(self.ollama_url + "/api/tags"))    # running: no reason
 
     def test_relaxed_kiwix_search_finds_long_questions(self):
         lib = self.lib()

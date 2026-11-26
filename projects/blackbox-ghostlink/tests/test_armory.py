@@ -310,5 +310,62 @@ class PublishTests(unittest.TestCase):
         self.assertEqual(code, 200 if armory.fits({"bbox_mm": [200, 200, 166]}, armory.load_printers()["ad5m"]) else 400)
 
 
+ORCA_231_COMMENTS = """; total layer number: 435
+; filament used [mm] = 11443.41
+; filament used [cm3] = 27.52
+; filament used [g] = 34.96
+; total filament used [g] = 34.96
+; total layers count = 435
+; estimated printing time (normal mode) = 1h 26m 21s
+; printer_model = Flashforge Adventurer 5M
+"""   # from a real OrcaSlicer 2.3.1 slice of the funnel with the vendored AD5M PETG profiles
+
+
+class OldSlicerTests(unittest.TestCase):
+    """OrcaSlicer 2.3.x has no --export-statistics; its G-code comments carry the same figures."""
+
+    def test_statistics_from_gcode_comments(self):
+        self.assertEqual(armory.gcode_stats(ORCA_231_COMMENTS),
+                         {"time": 5181.0, "weight": 34.96, "filaments": [{"length": 11443.41}], "layer_count": 435})
+        two = "; filament used [mm] = 100.5, 20.0\n; filament used [g] = 3.0, 1.0\n; estimated printing time (normal mode) = 2d 3m\n"
+        self.assertEqual(armory.gcode_stats(two), {"time": 172980.0, "weight": 4.0,
+                                                  "filaments": [{"length": 100.5}, {"length": 20.0}]})
+        self.assertEqual(armory.gcode_stats("; total filament used [g] = 0.00\n")["weight"], 0.0)
+
+    def test_slicer_without_statistics_flag_is_retried_once(self):
+        tmp = Path(tempfile.mkdtemp(prefix="old-orca-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        calls = tmp / "calls.txt"
+        script = tmp / "fake_orca.py"
+        script.write_text(f"""import sys
+from pathlib import Path
+args = sys.argv[1:]
+with open({str(calls)!r}, "a") as f:
+    f.write(" ".join(args) + "\\n")
+if "--export-statistics" in args:
+    sys.stderr.write("Invalid option --export-statistics\\n")
+    sys.exit(1)
+out = Path(args[args.index("--outputdir") + 1])
+(out / "plate_1.gcode").write_text("G28\\n" + {ORCA_231_COMMENTS!r})
+""")
+        if os.name == "nt":
+            fake = tmp / "fake_orca.cmd"
+            fake.write_text(f'@"{sys.executable}" "{script}" %*\r\n')
+        else:
+            fake = tmp / "fake_orca"
+            fake.write_text(f"#!{sys.executable}\n" + script.read_text())
+            fake.chmod(0o755)
+        stl = tmp / "t.stl"
+        stl.write_text("solid t\nendsolid t\n")
+        armory._NO_STATISTICS_FLAG.discard(str(fake))
+        info = armory.slice_stl(stl, "ad5m", "petg", tmp / "out" / "t.gcode", orca=str(fake))
+        self.assertEqual((info["time_s"], info["weight_g"], info["filament_mm"], info["layers"]), (5181.0, 34.96, 11443.4, 435))
+        self.assertEqual(info["printer_model"], "Flashforge Adventurer 5M")
+        self.assertEqual(len(calls.read_text().splitlines()), 2)       # rejected once, then without the flag
+        armory.slice_stl(stl, "ad5m", "pla", tmp / "out" / "t2.gcode", orca=str(fake))
+        self.assertEqual(len(calls.read_text().splitlines()), 3)       # remembered: no second rejection
+        self.assertNotIn("--export-statistics", calls.read_text().splitlines()[-1])
+
+
 if __name__ == "__main__":
     unittest.main()

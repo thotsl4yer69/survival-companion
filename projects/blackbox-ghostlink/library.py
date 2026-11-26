@@ -28,6 +28,7 @@ import math
 import platform
 import os
 import re
+import socket
 import sqlite3
 import threading
 import time
@@ -141,9 +142,34 @@ def check_local_url(url: str, label: str) -> str:
     return f"http://{parts.netloc}"
 
 
+# A loopback listener accepts at once. A closed loopback port costs ~2 s on Windows (SYN retries after
+# the reset), which made the dashboard's status call take ~4 s whenever kiwix-serve and Ollama were down.
+LOOPBACK_CONNECT_TIMEOUT = 0.5
+
+
+def loopback_closed(url: str) -> Optional[str]:
+    """For a loopback URL, why nothing is listening (None if something is, or the host is not loopback)."""
+    parts = urllib.parse.urlsplit(url)
+    host = parts.hostname or ""
+    if host != "localhost":
+        try:
+            if not ipaddress.ip_address(host).is_loopback:
+                return None
+        except ValueError:
+            return None
+    try:
+        socket.create_connection((host, parts.port or 80), timeout=LOOPBACK_CONNECT_TIMEOUT).close()
+        return None
+    except OSError as err:
+        return str(err) or type(err).__name__
+
+
 def http_request(url: str, *, data: Optional[bytes] = None, headers: Optional[dict] = None, timeout: float = 10,
                  max_bytes: int = 8 << 20, truncate: bool = False) -> Tuple[int, dict, bytes]:
     """One loopback request. Returns (status, headers, body); HTTP errors are returned, not raised."""
+    closed = loopback_closed(url)
+    if closed:
+        raise ServiceError(f"{urllib.parse.urlsplit(url).netloc} unreachable: nothing is listening ({closed})")
     req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
@@ -1160,8 +1186,12 @@ class Library:
             index, records = self.files.load()
             out["vault"].update({"label": index.get("label", ""), "vault_id": index.get("vault_id", ""),
                                  "files": len(records)})
+        # kiwix-serve and Ollama are probed in parallel: a dead service costs its connect timeout once, not twice
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            books_job = pool.submit(self.kiwix.books, max_age=max_age)
+            models_job = pool.submit(self.ollama.models)
         try:
-            books = self.kiwix.books(max_age=max_age)
+            books = books_job.result()
             out["kiwix"] = {"reachable": True, "url": self.kiwix.base, "books": [
                 {k: b[k] for k in ("title", "book", "articles", "language", "category", "fulltext")} for b in books]}
         except Exception as err:  # a broken component is reported, never fatal
@@ -1171,7 +1201,7 @@ class Library:
         except Exception as err:  # a broken component is reported, never fatal
             out["documents"] = {"present": False, "error": str(err)}
         try:
-            models = self.ollama.models()
+            models = models_job.result()
             chat, embed = self.pick_models(models)
             out["ollama"] = {"reachable": True, "url": self.ollama.base, "chat_model": chat, "embed_model": embed,
                              "models": [{k: m[k] for k in ("name", "size", "parameters", "quantization", "capabilities")}
