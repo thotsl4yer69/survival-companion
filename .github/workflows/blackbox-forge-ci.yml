@@ -1,17 +1,13 @@
-name: BLACKBOX Forge (Windows + Linux)
+name: BLACKBOX Forge + Field (Windows + Linux)
 on:
   push:
     branches: [main, 'forge-*']
     paths:
-      - 'projects/blackbox-ghostlink/forge/**'
-      - 'projects/blackbox-ghostlink/tests/test_forge.py'
-      - 'projects/blackbox-ghostlink/tests/fixtures/forge/**'
-      - 'projects/blackbox-ghostlink/campaign/**'
+      - 'projects/blackbox-ghostlink/**'
       - '.github/workflows/blackbox-forge-ci.yml'
   pull_request:
     paths:
-      - 'projects/blackbox-ghostlink/forge/**'
-      - 'projects/blackbox-ghostlink/tests/test_forge.py'
+      - 'projects/blackbox-ghostlink/**'
   workflow_dispatch:
     inputs:
       live_fetch:
@@ -48,8 +44,17 @@ jobs:
               assert hashlib.sha256(Path(rel).read_bytes()).hexdigest() == sha, rel
           print('release parity OK:', len(lines), 'files')
           PY
-      - name: Whole BLACKBOX suite (v0.4.0 + Forge)
+      - name: Optional packages for the document index, ARMORY and browser tests
+        run: |
+          sudo apt-get update -q && sudo apt-get install -y -q openscad
+          python -m pip install pypdf libzim playwright && python -m playwright install --with-deps chromium
+      - name: Whole BLACKBOX suite
         run: python -m unittest discover -s tests -v
+      - name: Browser tests (dashboard smoke + Ask panel, K9)
+        run: |
+          python tests/browser_smoke.py
+          python tests/browser_ask.py
+          python tests/browser_armory.py
   forge-tests:
     strategy:
       fail-fast: false
@@ -72,8 +77,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
+      - name: Document index packages (libzim wheels need Python 3.11+)
+        run: python -m pip install pypdf ${{ matrix.python != '3.9' && 'libzim' || '' }}
       - name: Forge acceptance tests (fault injection, resume, verify, lock)
         run: python -m unittest tests.test_forge -v
+      - name: Field knowledge tests (index, add/remove, retrieval, citations, signed links)
+        run: python -m unittest tests.test_forge_index tests.test_library -v
       - name: CLI smoke test via launcher (Windows)
         if: runner.os == 'Windows'
         shell: cmd
@@ -104,10 +113,18 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Real upstream fetch on Windows (Kiwix ZIM + Ollama model) and verify
+      - name: Real upstream fetch on Windows (Kiwix ZIM + Ollama model + kiwix-serve.exe) and verify
         shell: cmd
         run: |
           call forge\forge.cmd init "%RUNNER_TEMP%\LIVE" --label LIVE || exit /b 1
-          call forge\forge.cmd fetch "%RUNNER_TEMP%\LIVE" --profile test --only zimgit-water ai-all-minilm || exit /b 1
+          call forge\forge.cmd fetch "%RUNNER_TEMP%\LIVE" --profile test --only zimgit-water ai-all-minilm rt-kiwix-windows || exit /b 1
           call forge\forge.cmd verify "%RUNNER_TEMP%\LIVE" --strict || exit /b 1
           type "%RUNNER_TEMP%\LIVE\MANIFEST.sha256"
+      - name: Document index on Windows (PDFs inside the real ZIM)
+        shell: cmd
+        run: |
+          python -m pip install pypdf libzim || exit /b 1
+          call forge\forge.cmd index "%RUNNER_TEMP%\LIVE" || exit /b 1
+          call forge\forge.cmd verify "%RUNNER_TEMP%\LIVE" --strict || exit /b 1
+      - name: Launcher on Windows (real kiwix-serve.exe from the Vault, app, cited answer, clean stop)
+        run: python tools/launcher_smoke.py --vault "${{ runner.temp }}\LIVE" --services kiwix,app --question "How do I kill Giardia in drinking water?"

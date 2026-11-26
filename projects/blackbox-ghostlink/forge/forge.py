@@ -52,7 +52,9 @@ DEFAULT_CATALOG = HERE / "catalog.json"
 LOCAL_CATALOG = HERE / "catalog.local.json"
 STANDARD_DIRS = ("knowledge/zim", "ai/ollama/blobs", "ai/ollama/manifests", "ai/gguf",
                  "maps", "runtimes", "armory", "docs", "licences")
-KINDS = ("kiwix", "huggingface", "ollama", "http")
+KINDS = ("kiwix", "huggingface", "ollama", "http", "pmtiles")
+PROTOMAPS_BUILDS = "https://build-metadata.protomaps.dev/builds.json"
+PROTOMAPS_BASE = "https://build.protomaps.com/"
 # Entries an operating system creates at a drive root; they do not make a drive "in use".
 OS_ROOT_ENTRIES = {"System Volume Information", "$RECYCLE.BIN", "lost+found", ".Trash-1000", ".Trashes",
                    ".fseventsd", ".Spotlight-V100", "Thumbs.db", "desktop.ini", "IndexerVolumeGuid"}
@@ -114,6 +116,10 @@ class LockedError(ForgeError):
 
 class ReadOnlyVaultError(ForgeError):
     """The Vault is mounted read-only (the recommended field setup); nothing can be written."""
+
+
+class SpaceError(ForgeError):
+    exit_code = EXIT_SPACE
 
 
 class SourceError(ForgeError):
@@ -735,6 +741,16 @@ def validate_catalog(catalog: dict) -> None:
                      f"{item_id}: ollama model")
             _require(bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", item.get("tag", "latest"))),
                      f"{item_id}: ollama tag")
+        elif kind == "pmtiles":
+            bbox = item.get("bbox")
+            _require(isinstance(bbox, list) and len(bbox) == 4 and all(isinstance(v, (int, float)) for v in bbox)
+                     and -180 <= bbox[0] < bbox[2] <= 180 and -85.06 <= bbox[1] < bbox[3] <= 85.06,
+                     f"{item_id}: bbox must be [west, south, east, north] in degrees")
+            _require(isinstance(item.get("maxzoom"), int) and 0 <= item["maxzoom"] <= 15, f"{item_id}: maxzoom 0..15")
+            _require(isinstance(item.get("minzoom", 0), int) and 0 <= item.get("minzoom", 0) <= item["maxzoom"],
+                     f"{item_id}: minzoom 0..maxzoom")
+            _require(item.get("dest", "").endswith(".pmtiles"), f"{item_id}: dest must end in .pmtiles")
+            check_relpath(item["dest"])
         elif kind == "http":
             url = item.get("url", "")
             _require(url.startswith("https://"), f"{item_id}: http url must be https")
@@ -796,6 +812,7 @@ class FileSpec:
     integrity: str = "upstream-sha256"
     source: str = ""
     order: int = 0
+    extract: Optional[dict] = None      # pmtiles: {"bbox": [w, s, e, n], "maxzoom": z, "build": "YYYYMMDD"}
 
     @property
     def key(self) -> str:
@@ -878,8 +895,11 @@ def parse_checksum_list(text: str, name: str) -> Optional[str]:
 class Resolver:
     def __init__(self, http: Http, *, sleep: Callable[[float], None] = time.sleep,
                  kiwix_base: str = KIWIX_ZIM_BASE, hf_base: str = "https://huggingface.co",
-                 ollama_base: str = "https://" + OLLAMA_REGISTRY):
+                 ollama_base: str = "https://" + OLLAMA_REGISTRY, protomaps_builds: str = PROTOMAPS_BUILDS,
+                 protomaps_base: str = PROTOMAPS_BASE):
         self.http = http
+        self.protomaps_builds = protomaps_builds
+        self.protomaps_base = protomaps_base.rstrip("/") + "/"
         self.sleep = sleep
         self.kiwix_base = kiwix_base.rstrip("/") + "/"
         self.hf_base = hf_base.rstrip("/")
@@ -979,6 +999,24 @@ class Resolver:
         files.append(FileSpec(rel=rel, size=len(data), sha256=hashlib.sha256(data).hexdigest(), content=data,
                               integrity="registry-manifest", source=url, order=1))
         return Resolved(item_id, item, "manifest-" + hashlib.sha256(data).hexdigest()[:12], files)
+
+    def _resolve_pmtiles(self, item_id: str, item: dict) -> Resolved:
+        """Newest Protomaps daily planet build; the region is cut out of it by `pmtiles extract` at fetch time."""
+        try:
+            builds = json.loads(self._get(self.protomaps_builds, 4 << 20).decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ResolveError(f"{item_id}: unreadable Protomaps build list") from None
+        keys = sorted(b["key"] for b in builds if isinstance(b, dict) and
+                      re.fullmatch(r"\d{8}\.pmtiles", str(b.get("key", ""))))
+        if not keys:
+            raise ResolveError(f"{item_id}: no Protomaps builds listed at {self.protomaps_builds}")
+        url = self.protomaps_base + keys[-1]
+        self.http.check_url(url)
+        extract = {"bbox": [float(v) for v in item["bbox"]], "minzoom": int(item.get("minzoom", 0)),
+                   "maxzoom": int(item["maxzoom"]), "build": keys[-1][:8]}
+        spec = FileSpec(rel=item["dest"], size=None, sha256=None, urls=[url], integrity="derived-sha256",
+                        source=url, extract=extract)
+        return Resolved(item_id, item, keys[-1][:8], [spec])
 
     def _resolve_http(self, item_id: str, item: dict) -> Resolved:
         url = item["url"]
@@ -1311,6 +1349,8 @@ class Downloader:
 
     def fetch(self, spec: FileSpec, label: str = "") -> dict:
         final = os_path(self.vault.root, spec.rel)
+        if spec.extract is not None:
+            return fetch_pmtiles(self, spec, final, label)
         if spec.content is not None:
             if final.is_file() and final.read_bytes() == spec.content:
                 return self._record(spec, len(spec.content), spec.sha256 or hashlib.sha256(spec.content).hexdigest(), None)
@@ -1500,6 +1540,12 @@ def plan_report(vault: Vault, resolved: List[Resolved]) -> dict:
             counted.add(spec.rel)
             rec = records.get(spec.rel)
             on_disk = os_path(vault.root, spec.rel)
+            if spec.extract is not None:
+                if pmtiles_current(rec, spec, on_disk):
+                    present += rec["size"]
+                else:
+                    unknown += 1                 # extract size is known only once pmtiles has planned it
+                continue
             same = rec and ((spec.sha256 and rec.get("sha256") == spec.sha256) or
                             (not spec.sha256 and spec.md5 and rec.get("md5") == spec.md5))
             if same and on_disk.is_file() and on_disk.stat().st_size == spec.size:
@@ -1561,6 +1607,7 @@ def fetch_profile(vault: Vault, catalog: dict, profile: str, resolver: Resolver,
     errors = list(failed)
     ready = 0
     vault.log(f"fetch start profile={profile} items={len(resolved)} need={report['need_bytes']}")
+    resolved.sort(key=lambda r: r.item["kind"] == "pmtiles")     # map extracts need the go-pmtiles runtime first
     for res in resolved:
         out.write(f"\n== {res.item_id}: {res.item['title']} ({res.version})\n")
         out.flush()
@@ -1650,7 +1697,13 @@ def verify_vault(vault: Vault, quick: bool = False, strict: bool = False, out=No
               f"{len(bad)} problem(s), {len(untracked)} untracked"
               + (f", {cache} runtime cache file(s) ignored" if cache else "") + "\n")
     if bad:
-        out.write("To repair: run `fetch` again with the same profile; it re-downloads only the damaged files.\n")
+        owners = {rel: _item_of(vault, rel) or "" for rel in bad}
+        if any(not o.startswith("local-") and o != DOC_INDEX_ITEM for o in owners.values()):
+            out.write("To repair: run `fetch` again with the same profile; it re-downloads only the damaged files.\n")
+        if any(o == DOC_INDEX_ITEM for o in owners.values()):
+            out.write("To repair the document index: run `forge index --rebuild`.\n")
+        if any(o.startswith("local-") for o in owners.values()):
+            out.write("To repair your own files: add them again with `forge add ... --replace`.\n")
     return (EXIT_OK if ok else EXIT_FAIL), summary
 
 
@@ -1686,6 +1739,635 @@ def field_env(vault: Vault, shell: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+# --------------------------------------------------------------------------- offline vector maps (PMTiles)
+
+PMTILES_HEADER = 127
+
+
+def pmtiles_header(path: Path) -> dict:
+    """Fields of a PMTiles v3 header (spec: github.com/protomaps/PMTiles/blob/main/spec/v3/spec.md)."""
+    import struct
+    with open(path, "rb") as f:
+        raw = f.read(PMTILES_HEADER)
+    if len(raw) < PMTILES_HEADER or raw[:7] != b"PMTiles" or raw[7] != 3:
+        raise ForgeError(f"{path.name} is not a PMTiles v3 archive")
+    (root_off, root_len, meta_off, meta_len, leaf_off, leaf_len, data_off, data_len, addressed, entries,
+     contents) = struct.unpack_from("<11Q", raw, 8)
+    clustered, internal, tile_comp, tile_type, minz, maxz = struct.unpack_from("<6B", raw, 96)
+    w, s, e, n = (v / 1e7 for v in struct.unpack_from("<4i", raw, 102))
+    cz = raw[118]
+    clon, clat = (v / 1e7 for v in struct.unpack_from("<2i", raw, 119))
+    return {"tile_type": {1: "mvt", 2: "png", 3: "jpeg", 4: "webp", 5: "avif"}.get(tile_type, "unknown"),
+            "min_zoom": minz, "max_zoom": maxz, "bounds": [w, s, e, n], "center": [clon, clat, cz],
+            "addressed_tiles": addressed, "metadata_offset": meta_off, "metadata_length": meta_len,
+            "internal_compression": internal, "clustered": bool(clustered)}
+
+
+def pmtiles_current(old: Optional[dict], spec: FileSpec, final: Path, refresh_days: int = 90) -> bool:
+    """An existing extract of the same area and zooms is kept until it is `refresh_days` older than the newest
+    build, so a daily planet build does not mean a daily re-download."""
+    if not old or not isinstance(old.get("extract"), dict) or not final.is_file() or final.stat().st_size != old["size"]:
+        return False
+    a, b = old["extract"], spec.extract or {}
+    if [a.get(k) for k in ("bbox", "minzoom", "maxzoom")] != [b.get(k) for k in ("bbox", "minzoom", "maxzoom")]:
+        return False
+    try:
+        age = (datetime.strptime(b["build"], "%Y%m%d") - datetime.strptime(a["build"], "%Y%m%d")).days
+    except (KeyError, ValueError):
+        return False
+    return age < refresh_days
+
+
+def find_pmtiles_tool(vault: "Vault", out) -> Optional[str]:
+    """go-pmtiles: PMTILES env, then the Vault runtime for this machine (unpacked into .forge/tools), then PATH."""
+    if os.environ.get("PMTILES"):
+        return os.environ["PMTILES"] if Path(os.environ["PMTILES"]).is_file() else None
+    import platform
+    machine = platform.machine().lower()
+    folder = ("windows-amd64" if os.name == "nt" else
+              "linux-amd64" if machine in ("x86_64", "amd64") else "linux-arm64" if machine in ("aarch64", "arm64") else "")
+    records = vault.file_records()
+    found = sorted(rel for rel in records if folder and rel.startswith(f"runtimes/{folder}/go-pmtiles_"))
+    if found:
+        rel = found[-1]
+        rec = records[rel]
+        dest = vault.meta / "tools" / f"pmtiles-{rec['sha256'][:12]}"
+        exe = dest / ("pmtiles.exe" if os.name == "nt" else "pmtiles")
+        if not exe.is_file():
+            archive = os_path(vault.root, rel)
+            if hash_file(archive)[0] != rec["sha256"]:
+                raise ForgeError(f"{rel} does not match vault.json; run `forge verify` and `fetch` to repair it")
+            dest.mkdir(parents=True, exist_ok=True)
+            if rel.endswith(".zip"):
+                import zipfile
+                with zipfile.ZipFile(archive) as zf:
+                    member = next((n for n in zf.namelist() if n.rsplit("/", 1)[-1] in ("pmtiles", "pmtiles.exe")), None)
+                    if not member:
+                        raise ForgeError(f"{rel} has no pmtiles executable")
+                    exe.write_bytes(zf.read(member))
+            else:
+                import tarfile
+                with tarfile.open(archive, "r:gz") as tar:
+                    member = next((m for m in tar.getmembers() if m.isfile() and m.name.rsplit("/", 1)[-1] == "pmtiles"), None)
+                    if not member:
+                        raise ForgeError(f"{rel} has no pmtiles executable")
+                    exe.write_bytes(tar.extractfile(member).read())
+            if os.name == "posix":
+                exe.chmod(0o755)
+            out.write(f"  using go-pmtiles from the Vault ({rel})\n")
+        return str(exe)
+    return shutil.which("pmtiles")
+
+
+def fetch_pmtiles(dl: "Downloader", spec: FileSpec, final: Path, label: str) -> dict:
+    """Cut a region out of the planet build with `pmtiles extract`, check it with `pmtiles verify` and the
+    header, then record it. The digest is Forge's own (integrity derived-sha256): no upstream digest exists
+    for a custom extract; the record keeps the build, bbox and zoom range it was made from."""
+    vault, ext = dl.vault, spec.extract
+    old = vault.file_records().get(spec.rel)
+    if pmtiles_current(old, spec, final) and spec.rel not in vault.damaged():
+        if not dl.deep or hash_file(final)[0] == old["sha256"]:
+            return old
+    tool = find_pmtiles_tool(vault, dl.out)
+    if not tool:
+        raise ForgeError("offline maps need go-pmtiles: add the rt-pmtiles item for this computer to the profile "
+                         "(it is in scout/test) or put pmtiles on PATH / set PMTILES")
+    part = vault.partial_dir / (spec.key + ".pmtiles")
+    part.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError):
+        part.unlink()
+    w, s, e, n = ext["bbox"]
+    argv = [tool, "extract", spec.urls[0], str(part), f"--bbox={w},{s},{e},{n}", f"--maxzoom={ext['maxzoom']}",
+            "--download-threads=4"]
+    if ext.get("minzoom"):
+        argv.append(f"--minzoom={ext['minzoom']}")
+    dl.say(f"  extracting {spec.rel} from Protomaps build {ext['build']} (bbox {w},{s},{e},{n}, z{ext.get('minzoom', 0)}-{ext['maxzoom']})")
+    env = dict(os.environ)
+    for attempt in (1, 2, 3):
+        proc = subprocess.run(argv, capture_output=True, text=True, errors="replace", env=env, stdin=subprocess.DEVNULL)
+        summary = [l for l in (proc.stderr + proc.stdout).splitlines() if "transferred" in l or "Completed" in l]
+        if proc.returncode == 0 and part.is_file():
+            for line in summary[-2:]:
+                dl.say("  " + line.split(": ", 1)[-1])
+            break
+        dl.vault.log(f"pmtiles extract failed attempt={attempt} {spec.rel}: {(proc.stderr or proc.stdout)[-300:]}")
+        if attempt == 3:
+            raise SourceError(f"{spec.rel}: pmtiles extract failed: {(proc.stderr or proc.stdout).strip()[-300:]}")
+        dl.sleep(5 * attempt)
+    check = subprocess.run([tool, "verify", str(part)], capture_output=True, text=True, errors="replace",
+                           stdin=subprocess.DEVNULL)
+    if check.returncode != 0:
+        part.unlink()
+        raise IntegrityError(f"{spec.rel}: the extracted map failed `pmtiles verify`: {check.stderr.strip()[-300:]}")
+    header = pmtiles_header(part)
+    hb = header["bounds"]
+    if header["tile_type"] != "mvt" or header["max_zoom"] > ext["maxzoom"] or hb[0] > w + 1e-4 or hb[1] > s + 1e-4 \
+            or hb[2] < e - 1e-4 or hb[3] < n - 1e-4:
+        part.unlink()
+        raise IntegrityError(f"{spec.rel}: extracted archive does not cover the requested area/zooms ({header})")
+    sha, _ = hash_file(part)
+    size = part.stat().st_size
+    final.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(part, final)
+    fsync_dir(final.parent)
+    record = dl._record(spec, size, sha, None)
+    record["extract"] = ext
+    return record
+
+
+# --------------------------------------------------------------------------- local files + document index
+
+DOC_INDEX_REL = "knowledge/index/documents.sqlite3"
+DOC_INDEX_SCHEMA = 1
+DOC_INDEX_ITEM = "index-documents"
+INDEX_FILE_EXTS = (".pdf", ".txt", ".md")
+MAX_PDF_BYTES = 256 << 20
+MAX_PDF_PAGES = 3000
+INPROCESS_PDF_BYTES = 32 << 20           # larger PDFs are parsed in a child process with time and memory limits
+PDF_CHILD_SECONDS = 600
+PDF_CHILD_MEMORY = 3 << 30
+# `forge add` sections: Vault folder, accepted extensions, item id, category
+SECTIONS = {
+    "docs": ("docs", (".pdf", ".txt", ".md", ".epub", ".html", ".htm", ".png", ".jpg", ".jpeg", ".webp"),
+             "local-docs", "reference", "Operator documents (manuals, plans, references)"),
+    "prints": ("armory/user", (".stl", ".3mf", ".obj", ".step", ".stp", ".scad", ".gcode", ".bgcode", ".png",
+                               ".jpg", ".jpeg", ".webp", ".pdf", ".txt", ".md", ".json"),
+               "local-prints", "armory", "Operator 3D-print files"),
+}
+PIP_HINT = ("install them with: py -3 -m pip install --user libzim pypdf (Windows) or "
+            "python3 -m pip install --user libzim pypdf (Linux); libzim wheels need Python 3.11+")
+
+
+def _item_of(vault: "Vault", rel: str) -> Optional[str]:
+    for item_id, item in vault.index["items"].items():
+        if any(rec["path"] == rel for rec in item.get("files", [])):
+            return item_id
+    return None
+
+
+def _copy_hashed(src: Path, tmp: Path) -> Tuple[str, int]:
+    tmp.parent.mkdir(parents=True, exist_ok=True)
+    digest, size = hashlib.sha256(), 0
+    try:
+        with open(src, "rb") as fin, open(tmp, "wb") as fout:
+            while True:
+                block = fin.read(CHUNK)
+                if not block:
+                    break
+                digest.update(block)
+                fout.write(block)
+                size += len(block)
+            fout.flush()
+            os.fsync(fout.fileno())
+    except BaseException as err:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        if is_disk_full(err):
+            raise DiskFullError(f"Vault drive is full while copying {src.name}; free space and rerun") from None
+        raise
+    return digest.hexdigest(), size
+
+
+def add_local_files(vault: "Vault", paths: List[Path], section: str, replace: bool, out) -> int:
+    base, exts, item_id, category, title = SECTIONS[section]
+    plan: List[Tuple[Path, str]] = []
+    for raw in paths:
+        src = Path(raw).expanduser()
+        if src.is_dir():
+            found = [f for f in sorted(src.rglob("*")) if f.is_file() and not f.is_symlink()
+                     and f.suffix.lower() in exts and not any(part.startswith(".") for part in f.relative_to(src).parts)]
+            if not found:
+                raise ForgeError(f"{src}: no {section} files inside (accepted: {' '.join(exts)})")
+            plan += [(f, f"{base}/{src.resolve().name}/{f.relative_to(src).as_posix()}") for f in found]
+        elif src.is_file():
+            if src.suffix.lower() not in exts:
+                raise ForgeError(f"{src.name}: not accepted for {section} (accepted: {' '.join(exts)})")
+            plan.append((src, f"{base}/{src.name}"))
+        else:
+            raise ForgeError(f"{src}: no such file or folder")
+    rels = [rel for _, rel in plan]
+    if len(set(rels)) != len(rels):
+        raise ForgeError("two inputs would land on the same Vault path; rename one of them")
+    for rel in rels:
+        check_relpath(rel)
+    records = vault.file_records()
+    check_collisions(list(STANDARD_DIRS) + sorted(set(records) | set(rels)))
+    for rel in rels:
+        owner = _item_of(vault, rel)
+        if owner and owner != item_id:
+            raise ForgeError(f"{rel} already belongs to Vault item {owner}; choose another file name")
+    need = sum(src.stat().st_size for src, rel in plan if rel not in records)
+    free = shutil.disk_usage(vault.root).free
+    if need + (64 << 20) > free:
+        raise SpaceError(f"not enough space on the Vault drive: need {human(need)}, free {human(free)}")
+    item = vault.index["items"].get(item_id) or {"kind": "local", "title": title, "category": category,
+                                                  "licence": "Operator-supplied; the operator holds the rights",
+                                                  "commercial": "check", "version": "local", "files": []}
+    files = {rec["path"]: rec for rec in item.get("files", [])}
+    added = same = 0
+    for n, (src, rel) in enumerate(plan, 1):
+        dest = os_path(vault.root, rel)
+        old = files.get(rel)
+        if old:
+            src_sha, _ = hash_file(src)
+            if src_sha == old["sha256"] and dest.is_file() and dest.stat().st_size == old["size"]:
+                same += 1
+                continue
+            if not replace:
+                raise ForgeError(f"{rel} is already in the Vault with different content; add --replace to overwrite")
+        tmp = vault.meta / "incoming" / (hashlib.sha256(rel.encode("utf-8")).hexdigest()[:20] + ".tmp")
+        sha, size = _copy_hashed(src, tmp)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        replace_file(tmp, dest)
+        fsync_dir(dest.parent)
+        files[rel] = {"path": rel, "sha256": sha, "size": size, "integrity": "local-sha256",
+                      "source": "local:" + src.name}
+        added += 1
+        out.write(f"  [{n}/{len(plan)}] {rel} ({human(size)})\n")
+    item["files"] = [files[k] for k in sorted(files)]
+    item["fetched_utc"] = utcnow()
+    vault.record_item(item_id, item)
+    vault.write_manifest()
+    vault.log(f"add section={section} added={added} unchanged={same}")
+    out.write(f"{added} file(s) added, {same} already present; MANIFEST.sha256 updated\n")
+    if section == "docs" and added:
+        out.write("Run `forge index` to make new documents searchable by BLACKBOX.\n")
+    return EXIT_OK
+
+
+def remove_local_files(vault: "Vault", rels: List[str], out) -> int:
+    changed: Dict[str, dict] = {}
+    for raw in rels:
+        rel = raw.replace("\\", "/").strip("/")
+        owner = _item_of(vault, rel)
+        if owner is None:
+            raise ForgeError(f"{rel} is not a tracked Vault file")
+        if not owner.startswith("local-"):
+            raise ForgeError(f"{rel} belongs to catalogue item {owner}; only files added with `forge add` "
+                             "can be removed this way")
+        item = changed.setdefault(owner, vault.index["items"][owner])
+        with contextlib.suppress(FileNotFoundError):
+            os_path(vault.root, rel).unlink()
+        item["files"] = [rec for rec in item["files"] if rec["path"] != rel]
+        out.write(f"  removed {rel}\n")
+    for item_id, item in changed.items():
+        if item["files"]:
+            vault.record_item(item_id, item)
+        else:
+            del vault.index["items"][item_id]
+            vault.save()
+    vault.write_manifest()
+    out.write("MANIFEST.sha256 updated\n")
+    return EXIT_OK
+
+
+def _optional_module(name: str):
+    import importlib
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
+def chunk_text(text: str, target: int = 900, hard: int = 1400) -> List[str]:
+    """Pack extracted PDF/plain text into passages of about `target` characters for full-text search."""
+    text = re.sub(r"(\w)-\n(\w)", r"\1\2", text.replace("\r", ""))
+    paragraphs, cur = [], []
+    for line in text.split("\n"):
+        line = re.sub(r"\s+", " ", line).strip()
+        if line:
+            cur.append(line)
+        elif cur:
+            paragraphs.append(" ".join(cur))
+            cur = []
+    if cur:
+        paragraphs.append(" ".join(cur))
+    pieces: List[str] = []
+    for para in paragraphs:
+        while len(para) > hard:
+            cut = max(para.rfind(". ", 0, target + 200), para.rfind("? ", 0, target + 200))
+            if cut < target // 2:
+                cut = para.rfind(" ", 0, hard)
+            cut = cut + 1 if cut > 0 else hard
+            pieces.append(para[:cut].strip())
+            para = para[cut:].strip()
+        if para:
+            pieces.append(para)
+    out: List[str] = []
+    buf = ""
+    for piece in pieces:
+        if buf and len(buf) + 1 + len(piece) > target and len(buf) >= 200:   # short headings stay with their text
+            out.append(buf)
+            buf = piece
+        else:
+            buf = f"{buf} {piece}".strip()
+    if buf:
+        out.append(buf)
+    return [c for c in out if len(re.findall(r"[^\W_]{2,}", c)) >= 6]
+
+
+def pdf_pages(pypdf, data: bytes) -> Tuple[List[str], Optional[str], str]:
+    """(text per page, metadata title, status) using pypdf; never raises on a bad PDF."""
+    import io
+    import logging
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
+    try:
+        reader = pypdf.PdfReader(io.BytesIO(data), strict=False)
+        if reader.is_encrypted:
+            try:
+                if not reader.decrypt(""):
+                    return [], None, "encrypted"
+            except Exception:
+                return [], None, "encrypted"
+        title = None
+        with contextlib.suppress(Exception):
+            meta = reader.metadata
+            if meta and meta.title and len(str(meta.title).strip()) > 3:
+                title = re.sub(r"\s+", " ", str(meta.title)).strip()[:200]
+        pages: List[str] = []
+        for number, page in enumerate(reader.pages):
+            if number >= MAX_PDF_PAGES:
+                break
+            try:
+                pages.append(page.extract_text() or "")
+            except Exception:
+                pages.append("")
+    except Exception:
+        return [], None, "unreadable"
+    return pages, title, ("ok" if any(p.strip() for p in pages) else "no-text-layer")
+
+
+def _limit_child_memory():
+    with contextlib.suppress(Exception):
+        import resource
+        resource.setrlimit(resource.RLIMIT_AS, (PDF_CHILD_MEMORY, PDF_CHILD_MEMORY))
+
+
+def pdf_pages_isolated(pypdf, data: bytes) -> Tuple[List[str], Optional[str], str]:
+    """pdf_pages for big PDFs: a child process with a time limit (and a memory limit on Linux/macOS), so one
+    pathological file cannot hang or exhaust the Forge PC. Small PDFs are parsed in-process."""
+    if len(data) <= INPROCESS_PDF_BYTES:
+        return pdf_pages(pypdf, data)
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="forge-pdf-") as tmp:
+        src = Path(tmp) / "in.pdf"
+        src.write_bytes(data)
+        kwargs = {"preexec_fn": _limit_child_memory} if os.name == "posix" else {}
+        try:
+            result = subprocess.run([sys.executable, str(Path(__file__).resolve()), "_pdftext", str(src)],
+                                    capture_output=True, timeout=PDF_CHILD_SECONDS, stdin=subprocess.DEVNULL, **kwargs)
+        except subprocess.TimeoutExpired:
+            return [], None, "timeout"
+        try:
+            out = json.loads(result.stdout.decode("utf-8"))
+            return list(out["pages"]), out.get("title"), str(out["status"])
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+            return [], None, "unreadable"
+
+
+def _pdftext_main(path: str) -> int:
+    """Hidden helper for pdf_pages_isolated: print {pages,title,status} as JSON."""
+    pypdf = _optional_module("pypdf")
+    if pypdf is None:
+        return 2
+    pages, title, status = pdf_pages(pypdf, Path(path).read_bytes())
+    sys.stdout.write(json.dumps({"pages": pages, "title": title, "status": status}))
+    return 0
+
+
+def _zimgit_titles(archive) -> Dict[str, dict]:
+    """zimgit ZIMs list their PDFs (title, author, description) in database.js; map file name -> details."""
+    import ast
+    try:
+        item = archive.get_entry_by_path("database.js").get_item()
+        if item.size > (256 << 10):          # real zimgit catalogues are a few KB; literal_eval is memory-hungry
+            return {}
+        text = bytes(item.content).decode("utf-8", errors="replace").strip()
+    except Exception:
+        return {}
+    match = re.match(r"^\s*(?:var|let|const)\s+DATABASE\s*=\s*(\[.*\])\s*;?\s*$", text, re.S)
+    if not match:
+        return {}
+    try:
+        rows = ast.literal_eval(match.group(1))
+    except (ValueError, SyntaxError, MemoryError, RecursionError):
+        return {}
+    out: Dict[str, dict] = {}
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict):
+            continue
+        for name in row.get("fp") or []:
+            if isinstance(name, str):
+                out[name.rsplit("/", 1)[-1]] = {"title": str(row.get("ti") or "")[:200],
+                                                "author": str(row.get("aut") or "")[:200],
+                                                "description": str(row.get("dsc") or "")[:500]}
+    return out
+
+
+INDEX_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources(source TEXT PRIMARY KEY, kind TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  book TEXT NOT NULL DEFAULT '', book_uuid TEXT NOT NULL DEFAULT '', book_title TEXT NOT NULL DEFAULT '',
+  docs INTEGER NOT NULL DEFAULT 0, passages INTEGER NOT NULL DEFAULT 0, skipped INTEGER NOT NULL DEFAULT 0,
+  indexed_utc TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, source TEXT NOT NULL, path TEXT NOT NULL,
+  title TEXT NOT NULL, author TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '',
+  pages INTEGER NOT NULL DEFAULT 0, chars INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'ok');
+CREATE INDEX IF NOT EXISTS docs_source ON docs(source);
+CREATE VIRTUAL TABLE IF NOT EXISTS passages USING fts5(text, title, doc_id UNINDEXED, page UNINDEXED,
+  tokenize='porter unicode61 remove_diacritics 2');
+"""
+
+
+def _store_doc(db, source: str, path: str, title: str, info: dict, pages: List[Optional[str]], status: str) -> int:
+    chars = sum(len(p or "") for p in pages)
+    doc_id = db.execute("INSERT INTO docs(source,path,title,author,description,pages,chars,status) "
+                        "VALUES(?,?,?,?,?,?,?,?)", (source, path, title, info.get("author", ""),
+                                                   info.get("description", ""), len(pages), chars, status)).lastrowid
+    count = 0
+    for number, text in enumerate(pages, 1):
+        for chunk in chunk_text(text or ""):
+            db.execute("INSERT INTO passages(text,title,doc_id,page) VALUES(?,?,?,?)",
+                       (chunk, title, doc_id, number if status != "plain" else None))
+            count += 1
+    return count
+
+
+def _index_zim(db, vault: "Vault", rel: str, fingerprint: str, reader, pypdf, out) -> Tuple[int, int, int]:
+    path = os_path(vault.root, rel)
+    try:
+        archive = reader.Archive(str(path))
+    except Exception as err:
+        raise ForgeError(f"{rel}: libzim cannot open it ({err}); run `forge verify`") from None
+
+    def meta(key):
+        with contextlib.suppress(Exception):
+            value = archive.get_metadata(key)
+            return (value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)).strip()
+        return ""
+    titles = _zimgit_titles(archive)
+    docs = passages = skipped = 0
+    last = time.monotonic()
+    for number in range(archive.entry_count):
+        entry = archive.get_entry_by_id(number)
+        if entry.is_redirect:
+            continue
+        item = entry.get_item()
+        if item.mimetype != "application/pdf":
+            continue
+        info = titles.get(entry.path.rsplit("/", 1)[-1], {})
+        default_title = info.get("title") or Path(entry.path).stem
+        if item.size > MAX_PDF_BYTES:
+            _store_doc(db, rel, entry.path, default_title, info, [], "too-large")
+            skipped += 1
+            continue
+        pages, pdf_title, status = pdf_pages_isolated(pypdf, bytes(item.content))
+        passages += _store_doc(db, rel, entry.path, info.get("title") or pdf_title or default_title, info, pages, status)
+        docs += 1
+        skipped += status != "ok"
+        if time.monotonic() - last > 5:
+            out.write(f"    {rel.rsplit('/', 1)[-1]}: {docs} PDF(s), {passages} passages so far\n")
+            last = time.monotonic()
+    db.execute("INSERT INTO sources(source,kind,fingerprint,book,book_uuid,book_title,docs,passages,skipped,indexed_utc) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?)", (rel, "zim", fingerprint, path.stem, str(archive.uuid),
+                                                meta("Title") or path.stem, docs, passages, skipped, utcnow()))
+    return docs, passages, skipped
+
+
+def _index_file(db, vault: "Vault", rel: str, fingerprint: str, pypdf) -> Tuple[int, int, int]:
+    path = os_path(vault.root, rel)
+    if rel.lower().endswith(".pdf"):
+        if path.stat().st_size > MAX_PDF_BYTES:
+            passages, status = _store_doc(db, rel, rel, path.stem, {}, [], "too-large"), "too-large"
+        else:
+            pages, title, status = pdf_pages_isolated(pypdf, path.read_bytes())
+            passages = _store_doc(db, rel, rel, title or path.stem, {}, pages, status)
+    else:
+        text = path.read_bytes()[:MAX_PDF_BYTES].decode("utf-8", errors="replace")
+        heading = re.search(r"^\s*#\s+(.+)$", text, re.M)
+        status = "ok" if text.strip() else "no-text-layer"
+        passages = _store_doc(db, rel, rel, (heading.group(1).strip()[:200] if heading else path.stem), {},
+                              [text], "plain" if status == "ok" else status)
+    db.execute("INSERT INTO sources(source,kind,fingerprint,book,book_uuid,book_title,docs,passages,skipped,indexed_utc) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?)", (rel, "file", fingerprint, "", "", "Vault documents", 1, passages,
+                                                int(status not in ("ok", "plain")), utcnow()))
+    return 1, passages, int(status not in ("ok", "plain"))
+
+
+def _record_index(vault: "Vault", final: Path, sha: str, built: str) -> dict:
+    record = {"path": DOC_INDEX_REL, "sha256": sha, "size": final.stat().st_size,
+              "integrity": "derived-sha256", "source": "forge index"}
+    vault.index.pop("pending_index", None)
+    vault.record_item(DOC_INDEX_ITEM, {
+        "kind": "derived", "title": "Document text index (PDFs inside ZIMs and docs/)", "category": "reference",
+        "licence": "Derived from Vault content; each passage keeps its source document's licence",
+        "commercial": "check", "version": built, "fetched_utc": built, "files": [record]})
+    vault.write_manifest()
+    return record
+
+
+def build_document_index(vault: "Vault", out, *, rebuild: bool = False, docs_only: bool = False) -> int:
+    import sqlite3
+    records = vault.file_records()
+    zims = [] if docs_only else sorted(r for r in records if r.startswith("knowledge/zim/") and r.endswith(".zim"))
+    files = sorted(r for r in records if r.startswith("docs/") and r.lower().endswith(INDEX_FILE_EXTS))
+    pypdf = _optional_module("pypdf")
+    reader = _optional_module("libzim.reader") if zims else None
+    if zims and reader is None:
+        raise ForgeError("indexing PDFs inside ZIM files needs the libzim and pypdf packages; " + PIP_HINT +
+                         ". Or run `forge index --docs-only` to index only the docs/ folder")
+    if pypdf is None and (zims or any(f.lower().endswith(".pdf") for f in files)):
+        raise ForgeError("indexing PDFs needs the pypdf package; " + PIP_HINT)
+    wanted = {rel: records[rel]["sha256"] for rel in zims + files}
+    final = os_path(vault.root, DOC_INDEX_REL)
+    work = vault.meta / "index-build"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True, exist_ok=True)
+    tmp = work / "documents.sqlite3"
+    current = records.get(DOC_INDEX_REL)
+    pending = vault.index.get("pending_index")
+    if pending and final.is_file() and final.stat().st_size == pending.get("size") and \
+            hash_file(final)[0] == pending.get("sha256"):
+        # a previous run published the index but stopped before recording it: adopt it instead of rebuilding
+        current = _record_index(vault, final, pending["sha256"], pending.get("built", utcnow()))
+        out.write("Recorded the index left by an interrupted run.\n")
+    reused = False
+    if not rebuild and current and final.is_file() and final.stat().st_size == current["size"]:
+        if hash_file(final)[0] == current["sha256"]:
+            shutil.copyfile(final, tmp)
+            reused = True
+        else:
+            out.write("The existing index does not match vault.json; rebuilding it from scratch.\n")
+    db = sqlite3.connect(str(tmp))
+    try:
+        if reused:
+            try:
+                row = db.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+            except sqlite3.Error:
+                row = None
+            if not row or str(row[0]) != str(DOC_INDEX_SCHEMA):
+                db.close()
+                tmp.unlink()
+                db = sqlite3.connect(str(tmp))
+                reused = False
+        db.execute("PRAGMA journal_mode=MEMORY")
+        db.execute("PRAGMA synchronous=OFF")
+        try:
+            db.executescript(INDEX_SCHEMA_SQL)
+        except sqlite3.OperationalError as err:
+            raise ForgeError(f"this Python's SQLite cannot build the index ({err}); FTS5 is required") from None
+        have = dict(db.execute("SELECT source,fingerprint FROM sources").fetchall())
+        stale = [s for s in have if wanted.get(s) != have[s]]
+        todo = [s for s in wanted if have.get(s) != wanted[s]]
+        if not stale and not todo and reused:
+            out.write(f"Document index is up to date ({len(have)} source(s)).\n")
+            return EXIT_OK
+        for source in stale:
+            db.execute("DELETE FROM passages WHERE doc_id IN (SELECT id FROM docs WHERE source=?)", (source,))
+            db.execute("DELETE FROM docs WHERE source=?", (source,))
+            db.execute("DELETE FROM sources WHERE source=?", (source,))
+        db.commit()
+        totals = [0, 0, 0]
+        for n, source in enumerate(todo, 1):
+            out.write(f"  [{n}/{len(todo)}] indexing {source}\n")
+            if source.startswith("knowledge/zim/"):
+                result = _index_zim(db, vault, source, wanted[source], reader, pypdf, out)
+            else:
+                result = _index_file(db, vault, source, wanted[source], pypdf)
+            db.commit()
+            totals = [a + b for a, b in zip(totals, result)]
+            out.write(f"        {result[0]} document(s), {result[1]} passage(s)"
+                      + (f", {result[2]} without usable text" if result[2] else "") + "\n")
+        built = utcnow()
+        db.executemany("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                       [("schema", str(DOC_INDEX_SCHEMA)), ("built_utc", built), ("forge_version", VERSION)])
+        db.execute("INSERT INTO passages(passages) VALUES('optimize')")
+        db.commit()
+        if stale:
+            db.execute("VACUUM")
+        sources, docs, passages = db.execute("SELECT COUNT(*), SUM(docs), SUM(passages) FROM sources").fetchone()
+    except BaseException as err:
+        db.close()
+        if is_disk_full(err):
+            raise DiskFullError("Vault drive is full while building the document index; free space and rerun") from None
+        raise
+    db.close()
+    with open(tmp, "rb+") as handle:
+        os.fsync(handle.fileno())
+    sha, _ = hash_file(tmp)
+    vault.index["pending_index"] = {"sha256": sha, "size": tmp.stat().st_size, "built": built}
+    vault.save()                       # a stop between the replace and the record is recovered next run
+    final.parent.mkdir(parents=True, exist_ok=True)
+    replace_file(tmp, final)
+    fsync_dir(final.parent)
+    shutil.rmtree(work, ignore_errors=True)
+    _record_index(vault, final, sha, built)
+    vault.log(f"index sources={sources} docs={docs} passages={passages} stale={len(stale)} new={len(todo)}")
+    out.write(f"Document index ready: {sources or 0} source(s), {docs or 0} document(s), {passages or 0} passage(s); "
+              f"MANIFEST.sha256 updated\n")
+    return EXIT_OK
+
+
 # --------------------------------------------------------------------------- CLI
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1717,6 +2399,19 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("vault", type=Path)
     status = sub.add_parser("status", help="summarise the Vault")
     status.add_argument("vault", type=Path)
+    index = sub.add_parser("index", help="build the BLACKBOX document text index (PDFs inside ZIMs and docs/)")
+    index.add_argument("vault", type=Path)
+    index.add_argument("--rebuild", action="store_true", help="start from scratch instead of updating")
+    index.add_argument("--docs-only", action="store_true", help="index only the docs/ folder (no libzim needed)")
+    add = sub.add_parser("add", help="copy your own files (manuals, 3D-print files) into the Vault")
+    add.add_argument("vault", type=Path)
+    add.add_argument("paths", nargs="+", type=Path, metavar="PATH", help="files or folders")
+    add.add_argument("--to", choices=sorted(SECTIONS), default="docs",
+                     help="docs: manuals and references (searchable after `index`); prints: 3D-print files")
+    add.add_argument("--replace", action="store_true", help="overwrite a Vault file of the same name")
+    remove = sub.add_parser("remove", help="delete files that were added with `add`")
+    remove.add_argument("vault", type=Path)
+    remove.add_argument("paths", nargs="+", metavar="VAULT_PATH", help="e.g. docs/manual.pdf")
     env = sub.add_parser("env", help="print Field environment settings for this Vault")
     env.add_argument("vault", type=Path)
     env.add_argument("--shell", choices=("powershell", "cmd", "setx", "sh"),
@@ -1809,6 +2504,14 @@ def main(argv: Optional[List[str]] = None, *, http: Optional[Http] = None, resol
                 n = Vault.open(vault.root).write_manifest()
             out.write(f"MANIFEST.sha256 written with {n} file(s)\n")
             return EXIT_OK
+        if args.command in ("index", "add", "remove"):
+            with vault.lock():
+                vault = Vault.open(vault.root)
+                if args.command == "index":
+                    return build_document_index(vault, out, rebuild=args.rebuild, docs_only=args.docs_only)
+                if args.command == "add":
+                    return add_local_files(vault, args.paths, args.to, args.replace, out)
+                return remove_local_files(vault, args.paths, out)
         if args.command == "status":
             return cmd_status(vault, out)
         if args.command == "env":
@@ -1832,6 +2535,8 @@ def main(argv: Optional[List[str]] = None, *, http: Optional[Http] = None, resol
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "_pdftext":
+        sys.exit(_pdftext_main(sys.argv[2]))
     try:
         sys.exit(main())
     except BrokenPipeError:  # output piped into `head`, `findstr` etc. that exited early

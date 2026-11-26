@@ -322,6 +322,74 @@
       "licence": "Mostly CC BY-NC-SA",
       "commercial": "no"
     },
+    "map-australia-z10": {
+      "kind": "pmtiles",
+      "bbox": [
+        112.9,
+        -43.7,
+        153.7,
+        -10.6
+      ],
+      "maxzoom": 10,
+      "minzoom": 0,
+      "dest": "maps/australia-z10.pmtiles",
+      "title": "Australia map to town level (zoom 0-10)",
+      "category": "maps",
+      "approx_gb": 0.055,
+      "commercial": "yes",
+      "licence": "ODbL 1.0 (c) OpenStreetMap contributors; Natural Earth (public domain); Protomaps basemap schema (BSD-3-Clause)"
+    },
+    "map-bendigo-test": {
+      "kind": "pmtiles",
+      "bbox": [
+        144.2,
+        -36.82,
+        144.36,
+        -36.7
+      ],
+      "maxzoom": 14,
+      "minzoom": 0,
+      "dest": "maps/bendigo-test.pmtiles",
+      "title": "Bendigo test map (zoom 0-14, ~2 MB)",
+      "category": "maps",
+      "approx_gb": 0.002,
+      "commercial": "yes",
+      "licence": "ODbL 1.0 (c) OpenStreetMap contributors; Natural Earth (public domain); Protomaps basemap schema (BSD-3-Clause)"
+    },
+    "map-victoria-z15": {
+      "kind": "pmtiles",
+      "bbox": [
+        140.95,
+        -39.2,
+        150.0,
+        -33.98
+      ],
+      "maxzoom": 15,
+      "minzoom": 0,
+      "dest": "maps/victoria-z15.pmtiles",
+      "title": "Victoria street map with buildings and paths (zoom 0-15)",
+      "category": "maps",
+      "approx_gb": 0.53,
+      "commercial": "yes",
+      "licence": "ODbL 1.0 (c) OpenStreetMap contributors; Natural Earth (public domain); Protomaps basemap schema (BSD-3-Clause)"
+    },
+    "map-world-z6": {
+      "kind": "pmtiles",
+      "bbox": [
+        -180,
+        -85,
+        180,
+        85
+      ],
+      "maxzoom": 6,
+      "minzoom": 0,
+      "dest": "maps/world-z6.pmtiles",
+      "title": "World overview map (zoom 0-6)",
+      "category": "maps",
+      "approx_gb": 0.045,
+      "commercial": "yes",
+      "licence": "ODbL 1.0 (c) OpenStreetMap contributors; Natural Earth (public domain); Protomaps basemap schema (BSD-3-Clause)"
+    },
     "maps-australia-osm": {
       "kind": "http",
       "url": "https://download.geofabrik.de/australia-oceania/australia-latest.osm.pbf",
@@ -539,6 +607,48 @@
       "version": "v0.40.17",
       "sha256_list_url": "https://github.com/ollama/ollama/releases/download/v0.40.17/sha256sum.txt",
       "sha256_list_name": "./ollama-windows-amd64.zip"
+    },
+    "rt-pmtiles-arm64": {
+      "kind": "http",
+      "url": "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_arm64.tar.gz",
+      "dest": "runtimes/linux-arm64/go-pmtiles_1.31.2_Linux_arm64.tar.gz",
+      "title": "go-pmtiles 1.31.2 for the Orin (ARM64)",
+      "category": "runtime",
+      "approx_gb": 0.016,
+      "licence": "BSD-3-Clause",
+      "commercial": "yes",
+      "version": "1.31.2",
+      "sha256": "f8bd47e7ea866863489cad588fbaf2f31f42e5821f7a03f009b3769f05801cb1",
+      "size": 15779781,
+      "pin_note": "Pinned 2026-11-25 from GitHub over TLS; go-pmtiles publishes no checksum file for v1.31.2"
+    },
+    "rt-pmtiles-linux-x86_64": {
+      "kind": "http",
+      "url": "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Linux_x86_64.tar.gz",
+      "dest": "runtimes/linux-amd64/go-pmtiles_1.31.2_Linux_x86_64.tar.gz",
+      "title": "go-pmtiles 1.31.2 for x86-64 Linux",
+      "category": "runtime",
+      "approx_gb": 0.017,
+      "licence": "BSD-3-Clause",
+      "commercial": "yes",
+      "version": "1.31.2",
+      "sha256": "3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f",
+      "size": 17444324,
+      "pin_note": "Pinned 2026-11-25 from GitHub over TLS; go-pmtiles publishes no checksum file for v1.31.2"
+    },
+    "rt-pmtiles-windows": {
+      "kind": "http",
+      "url": "https://github.com/protomaps/go-pmtiles/releases/download/v1.31.2/go-pmtiles_1.31.2_Windows_x86_64.zip",
+      "dest": "runtimes/windows-amd64/go-pmtiles_1.31.2_Windows_x86_64.zip",
+      "title": "go-pmtiles 1.31.2 for Windows (map extracts)",
+      "category": "runtime",
+      "approx_gb": 0.018,
+      "licence": "BSD-3-Clause",
+      "commercial": "yes",
+      "version": "1.31.2",
+      "sha256": "a658baa4d7e55020aef6ca17bd9ff9faa1582671266b36f58c52db0ac8e785a1",
+      "size": 17842310,
+      "pin_note": "Pinned 2026-11-25 from GitHub over TLS; go-pmtiles publishes no checksum file for v1.31.2"
     },
     "se-3dprinting": {
       "kind": "kiwix",
@@ -810,6 +920,16 @@
       "licence": "CC BY-SA 4.0 (attribution + share-alike)",
       "commercial": "yes"
     },
+    "wikipedia-en-100": {
+      "kind": "kiwix",
+      "path": "wikipedia",
+      "name": "wikipedia_en_100",
+      "title": "Wikipedia: 100 popular articles (tiny, test)",
+      "category": "test",
+      "approx_gb": 0.3,
+      "licence": "CC BY-SA 4.0 (attribution + share-alike)",
+      "commercial": "yes"
+    },
     "wikipedia-maxi": {
       "kind": "kiwix",
       "path": "wikipedia",
@@ -953,20 +1073,26 @@
   },
   "profiles": {
     "test": {
-      "title": "Tiny proof set (~0.5 GB): one ZIM, two models, kiwix-serve for x86-64",
+      "title": "Tiny proof set (~0.8 GB): two small ZIMs, two models, a 2 MB map, kiwix-serve and go-pmtiles",
       "items": [
         "zimgit-water",
+        "wikipedia-en-100",
         "ai-all-minilm",
         "ai-smollm2-135m",
         "gguf-smollm2-135m",
-        "rt-kiwix-linux-x86_64"
+        "rt-kiwix-linux-x86_64",
+        "rt-kiwix-windows",
+        "map-bendigo-test",
+        "rt-pmtiles-linux-x86_64",
+        "rt-pmtiles-windows"
       ]
     },
     "lab-linux": {
       "title": "x86-64 Linux runtimes for testing a Vault on a Linux PC",
       "items": [
         "rt-ollama-linux-amd64",
-        "rt-kiwix-linux-x86_64"
+        "rt-kiwix-linux-x86_64",
+        "rt-pmtiles-linux-x86_64"
       ]
     },
     "scout": {
@@ -995,7 +1121,11 @@
         "rt-ollama-windows",
         "rt-kiwix-aarch64",
         "rt-kiwix-windows",
-        "maps-victoria-osm"
+        "rt-pmtiles-windows",
+        "rt-pmtiles-arm64",
+        "map-world-z6",
+        "map-australia-z10",
+        "map-victoria-z15"
       ]
     },
     "field": {
@@ -1052,7 +1182,8 @@
         "trueprepper",
         "ai-qwen3-1.7b",
         "ai-qwen3-8b",
-        "gguf-qwen2.5-1.5b"
+        "gguf-qwen2.5-1.5b",
+        "maps-victoria-osm"
       ]
     },
     "maximum": {

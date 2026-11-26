@@ -3,7 +3,8 @@
 const $ = s => document.querySelector(s);
 const $$ = s => [...document.querySelectorAll(s)];
 const clean = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
-const state = { status:null, supplies:[], messages:[], knowledge:[], notes:[], waypoints:[], telemetry:[], events:[], checklist:[] };
+const state = { status:null, supplies:[], messages:[], knowledge:[], notes:[], waypoints:[], telemetry:[], events:[], checklist:[], library:null };
+let modelChoiceTouched=false;
 let token = '';
 try { token = sessionStorage.getItem('blackbox_access_token') || ''; } catch {}
 let noticeTimer;
@@ -25,7 +26,7 @@ async function api(path, method='GET', payload=null) {
   let response;
   try { response = await fetch('/api/' + path, options); }
   catch (error) { $('#api-state').textContent='DISCONNECTED'; throw Error('Local service unreachable: ' + error.message); }
-  if(response.status===401) { $('#auth-gate').hidden=false; throw Error('Access token required or rejected'); }
+  if(response.status===401) { try { await response.text(); } catch {} $('#auth-gate').hidden=false; throw Error('Access token required or rejected'); }
   let data;
   try { data=await response.json(); }
   catch { throw Error('Unexpected server response'); }
@@ -34,7 +35,7 @@ async function api(path, method='GET', payload=null) {
 }
 async function fetchFile(path, filename) {
   const response = await fetch('/api/' + path, {headers:authenticatedHeaders()});
-  if(response.status===401) {$('#auth-gate').hidden=false;throw Error('Access token required');}
+  if(response.status===401) {try { await response.text(); } catch {} $('#auth-gate').hidden=false;throw Error('Access token required');}
   if(!response.ok) throw Error(`Could not export (${response.status})`);
   const blob=await response.blob(), url=URL.createObjectURL(blob), a=document.createElement('a');
   a.href=url; a.download=filename; document.body.appendChild(a); a.click(); a.remove();
@@ -66,7 +67,8 @@ function renderStatus(){
     ['Knowledge search',s.assistant.search_available?'AVAILABLE':'UNAVAILABLE',s.assistant.search_available?'good':'bad'],
     ['LoRa / Meshtastic',s.radio.state.replace(/-/g,' '),s.radio.state==='serial-connected-not-range-tested'?'warn':'bad'],
     ['Home Assistant',s.home_assistant.configured?'CONFIGURED; NOT TESTED':'NOT CONFIGURED',s.home_assistant.configured?'warn':''],
-    ['Offline local AI',s.assistant.local_model_configured?'MODEL CONFIGURED; NOT TESTED':'SEARCH ONLY',''],
+    ['Offline library',s.library&&s.library.zims?s.library.zims+' ZIM · '+s.library.documents+' DOCS':'NO ZIM SERVED',s.library&&s.library.zims?'good':'warn'],
+    ['Offline local AI',s.library&&s.library.chat_model?s.library.chat_model.toUpperCase():(s.assistant.local_model_configured?'MODEL CONFIGURED; NOT TESTED':'SEARCH ONLY'),s.library&&s.library.chat_model?'good':''],
     ['Geographical basemap',s.maps.mbtiles_configured?'LOCAL FILE CONFIGURED':'NOT LOADED',''],
     ['GPS receiver',s.maps.gps_receiver_connected?'CONNECTED':'NOT CONNECTED',''],
   ].map(([name,value,c])=>`<div class="statusrow"><b>${clean(name)}</b><span class="${c}">${clean(value)}</span></div>`).join('');
@@ -101,13 +103,98 @@ function renderKnowledge(){
   $('#knowledge-count').textContent=state.knowledge.length+' local documents';
   $('#knowledge-list').innerHTML=state.knowledge.map(x=>`<button class="doccard" data-doc="${clean(x.slug)}"><strong>${clean(x.title)}</strong><span>${clean(x.summary||'').replace(/^#[^\n]*\n/,'').slice(0,110)}...</span></button>`).join('')||empty('No files indexed.');
 }
-function showSearchResults(data) {
-  const docs=data.results||[],sources=data.sources||[];
-  let result=data.mode==='local-ollama'?`<div class="record"><strong>LOCAL MODEL RESPONSE</strong><p>${clean(data.answer)}</p><small>${clean(data.warning)}</small></div>`:'';
-  if(data.mode==='offline-search' && !docs.length)result=empty('No indexed documents match those search terms.');
-  result+=docs.map(x=>record(x.title,x.body.slice(0,1200),tag(x.slug),`<button class="btn slim" data-doc="${clean(x.slug)}">Read entire document</button>`)).join('');
-  if(data.mode==='local-ollama')result+=`<div class="record"><small>Local references: ${sources.map(x=>clean(x.title)).join('; ')||'none'}</small></div>`;
-  $('#knowledge-results').innerHTML=result;
+const FLAG_TEXT={'weak-support':'Weak match with the cited source','uncited':'No citation for this sentence','invalid-citation':'Cited a source that does not exist'};
+function flagText(f){return f.startsWith('number-not-in-source:')?'Number not found in the cited source: '+f.split(':')[1]:(FLAG_TEXT[f]||f);}
+function citeLinks(refs){return (refs||[]).map(r=>`<a class="cite" href="#src-${Number(r)}" data-cite="${Number(r)}" aria-label="Source ${Number(r)}">${Number(r)}</a>`).join('');}
+function showAnswer(data){
+  const heads={model:'ANSWER · LOCAL MODEL'+(data.model?' ('+data.model+')':'')+(data.fully_cited?' · EVERY SENTENCE CITED':' · PARTLY CITED: CHECK MARKED LINES'),extractive:'BEST MATCHING PASSAGES · QUOTED FROM SOURCES',none:'NOT IN THE LIBRARY'};
+  const sentences=(data.sentences||[]).map(s=>{
+    const flags=(s.flags||[]).filter(f=>f!=='verbatim');
+    const marks=flags.map(f=>`<span class="flagtag">${clean(flagText(f))}</span>`).join('');
+    return `<span class="sent${flags.length?' flagged':''}">${clean(s.text)}</span>${citeLinks(s.refs)}${marks}`;
+  });
+  const body=data.mode==='extractive'?sentences.map(x=>`<p>${x}</p>`).join(''):`<p>${sentences.join(' ')||clean(data.answer)}</p>`;
+  const r=data.retrieval||{},g=data.generation||{};
+  const meta=[`${(data.sources||[]).length} source(s)`,`retrieval ${r.ms??'—'} ms`].concat(g.ms?[`model ${(g.ms/1000).toFixed(1)} s`]:[]).concat(r.embedding?['ranked with '+r.embedding]:[]);
+  const notes=(data.notes||[]).map(n=>`<div class="note">${clean(n)}</div>`).join('');
+  const sources=(data.sources||[]).map(s=>{
+    const where=[s.source,s.heading&&s.heading!==s.title?s.heading:'',s.page?'page '+s.page:''].filter(Boolean).join(' · ');
+    const open=s.url?`<a class="btn slim" href="${clean(s.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:(s.ref&&s.ref.kind==='local'?`<button class="btn slim" data-doc="${clean(s.ref.slug)}">Read note</button>`:'');
+    return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small><p>${clean(String(s.text||'').slice(0,700))}${String(s.text||'').length>700?'…':''}</p><div class="actions">${open}</div></li>`;
+  }).join('');
+  $('#knowledge-results').innerHTML=`<div class="answer"><h4>${clean(heads[data.mode]||'ANSWER')}</h4>${body}${notes}<div class="meta">${clean(meta.join(' · '))}</div></div>`+
+    (sources?`<ol class="sources">${sources}</ol>`:'')+`<p class="muted micro">${clean(data.warning||'')}</p>`;
+}
+function renderLibrary(){
+  const s=state.library;if(!s)return;
+  const k=s.kiwix||{},d=s.documents||{},o=s.ollama||{},v=s.vault||{};
+  const books=k.books||[];
+  $('#library-chip').textContent='LIBRARY: '+(books.length?books.length+' ZIM':'NO ZIM')+(d.present?' · '+d.documents+' DOCS':'')+(o.chat_model?' · AI':'');
+  $('#library-chip').className='chip '+(books.length||d.present?'':'warn');
+  $('#library-summary').textContent=v.present?(v.label||'Vault')+' · '+(v.files||0)+' files':'No Vault configured';
+  const rows=[
+    ['Vault',v.present?'MOUNTED':(v.configured?'NOT FOUND':'NOT CONFIGURED'),v.present?'good':'warn'],
+    ['Offline library (kiwix-serve)',k.reachable?books.length+' ZIM file(s)':'NOT RUNNING',k.reachable?'good':'bad'],
+    ['Document index',d.present?`${d.documents} documents · ${d.passages} passages`:'NOT BUILT',d.present?'good':'warn'],
+    ['Answer model',o.chat_model||'NONE INSTALLED',o.chat_model?'good':'warn'],
+    ['Ranking model',o.embed_model||'KEYWORDS ONLY',o.embed_model?'good':''],
+  ].map(([n,val,c])=>`<div class="statusrow"><b>${clean(n)}</b><span class="${c}">${clean(val)}</span></div>`).join('');
+  const list=books.map(b=>`<div class="statusrow"><b>${clean(b.title)}</b><span>${Number(b.articles).toLocaleString()} articles · <a href="${clean(b.url)}" target="_blank" rel="noopener noreferrer">browse</a></span></div>`).join('');
+  $('#library-list').innerHTML=rows+list;
+  const box=$('#use-model');
+  box.disabled=!o.chat_model;
+  $('#model-name').textContent=o.chat_model?'('+o.chat_model+')':'(no model installed)';
+  if(!modelChoiceTouched)box.checked=!!o.chat_model;
+}
+async function refreshLibrary(){
+  try{state.library=await api('library/status');renderLibrary();}catch(err){$('#library-chip').textContent='LIBRARY: ERROR';}
+}
+let armoryFilter='all',customPart=null;
+function minutes(s){const m=Math.round(Number(s)/60);return m>=60?`${Math.floor(m/60)} h ${m%60} min`:`${m} min`;}
+function renderArmory(){
+  const a=state.armory;if(!a)return;
+  const printers=a.printers||{};
+  $('#armory-chip').textContent=`ARMORY: ${a.parts.length} PARTS`+(a.published?'':' · NOT PUBLISHED')+(a.tools.openscad?' · CUSTOM ON':'');
+  $('#armory-chip').className='chip '+(a.published?'':'warn');
+  const cats=['all',...new Set(a.parts.map(p=>p.category))];
+  $('#armory-filter').innerHTML=cats.map(c=>`<button class="btn slim${c===armoryFilter?' active':''}" data-armory-cat="${clean(c)}">${clean(c==='all'?'All parts':c)}</button>`).join('');
+  const shown=a.parts.filter(p=>armoryFilter==='all'||p.category===armoryFilter);
+  $('#armory-grid').innerHTML=shown.map(p=>{
+    const out=(p.outputs||[])[0]||{};
+    const img=out.preview?`<img src="${clean(out.preview)}" alt="Preview of ${clean(p.title)}" loading="lazy">`:'<div class="noimg">Not built yet: run armory/build.py build --vault</div>';
+    const stats=(p.outputs||[]).flatMap(o=>(o.gcode||[]).map(g=>`${clean((printers[g.printer]||{}).title||g.printer)}${o.variant?' ('+clean(o.variant)+')':''}: ${minutes(g.time_s)} · ${Number(g.weight_g).toFixed(0)} g ${clean(String(g.material).toUpperCase())}`)).join('<br>');
+    const links=(p.outputs||[]).flatMap(o=>[o.stl?`<a class="btn slim" href="${clean(o.stl)}" download>STL${o.variant?' '+clean(o.variant):''}</a>`:''].concat((o.gcode||[]).filter(g=>g.url).map(g=>`<a class="btn slim" href="${clean(g.url)}" download>G-code ${clean(g.printer)}${o.variant?' '+clean(o.variant):''}</a>`))).join('');
+    const custom=p.customisable&&a.tools.openscad?`<button class="btn slim" data-customise="${clean(p.id)}">Customise</button>`:'';
+    return `<article class="partcard" data-part="${clean(p.id)}">${img}<h4>${clean(p.title)}</h4>${tag(p.category)}<p>${clean(p.description)}</p><div class="stats">${stats||'Not pre-sliced'}</div><small class="muted">${clean((p.print||{}).notes||'')}</small><div class="actions">${links}${custom}</div></article>`;
+  }).join('')||empty('No parts.');
+  const user=a.user_files||[];
+  $('#user-prints-count').textContent=user.length+' file(s)';
+  $('#user-prints').innerHTML=user.length?user.map(f=>record(f.name,`${(Number(f.size)/1024).toFixed(0)} KiB`,'',`<a class="btn slim" href="${clean(f.url)}" download>Download</a>`)).join(''):empty('No print files of your own in the Vault yet.');
+}
+async function refreshArmory(){
+  try{state.armory=await api('armory');renderArmory();}catch(err){$('#armory-chip').textContent='ARMORY: ERROR';notice(err.message);}
+}
+function openCustomise(id){
+  const p=(state.armory?.parts||[]).find(x=>x.id===id);if(!p)return;
+  customPart=p;
+  $('#custom-title').textContent='Customise: '+p.title;
+  const fields=Object.entries(p.params||{}).map(([k,v])=>`<label>${clean(v.label)}${v.unit?' ('+clean(v.unit)+')':''}<input name="p_${clean(k)}" type="number" required min="${Number(v.min)}" max="${Number(v.max)}" step="${Number(v.step)||'any'}" value="${Number(v.default)}"></label>`);
+  if((p.variants||[]).filter(Boolean).length)fields.push(`<label>Piece<select name="variant">${p.variants.map(v=>`<option value="${clean(v)}">${clean(v)}</option>`).join('')}</select></label>`);
+  $('#custom-fields').innerHTML=fields.join('')||'<p class="muted">This part has no adjustable parameters.</p>';
+  const printers=state.armory.printers||{};
+  $('#custom-printer').innerHTML='<option value="">STL (any slicer)</option>'+(state.armory.tools.orcaslicer?Object.entries(printers).map(([k,v])=>`<option value="${clean(k)}">G-code for ${clean(v.title)}</option>`).join(''):'');
+  $('#custom-material').value=String((p.print||{}).material||'petg').toLowerCase();
+  $('#custom-note').textContent=state.armory.tools.orcaslicer?'G-code uses the vendored OrcaSlicer profiles for your printers.':'OrcaSlicer is not installed on this machine: custom parts download as STL.';
+  $('#armory-custom').hidden=false;$('#armory-custom').scrollIntoView({behavior:'smooth'});
+}
+async function downloadPost(path,payload){
+  const response=await fetch('/api/'+path,{method:'POST',headers:authenticatedHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
+  if(response.status===401){try{await response.text();}catch{}$('#auth-gate').hidden=false;throw Error('Access token required');}
+  if(!response.ok){let msg=`HTTP ${response.status}`;try{msg=(await response.json()).error||msg;}catch{}throw Error(msg);}
+  const name=(response.headers.get('Content-Disposition')||'').match(/filename="([^"]+)"/)?.[1]||'part';
+  const blob=await response.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');
+  a.href=url;a.download=name;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  return name;
 }
 function renderNotes(){
   $('#note-list').innerHTML=state.notes.length?state.notes.map(x=>record(x.title,x.body,`<small>${clean(x.created)}</small>`,button('Delete','delete-notes',x.id))).join(''):empty('No field notes yet.');
@@ -131,6 +218,7 @@ function renderWaypoints(){
     if(tileZoom===null)tileZoom=Math.min(Math.max(12,state.status.maps.min_zoom),state.status.maps.max_zoom);
     // Runs after this tab becomes visible (hidden maps have no width).
     if($('#navigation').classList.contains('active'))renderOfflineTiles();
+    if(mapModule)mapModule.setWaypoints(state.waypoints);
   }
 }
 function project(lat,lon,z){
@@ -139,6 +227,27 @@ function project(lat,lon,z){
   const rad=safeLat*Math.PI/180;
   return {x:(lon+180)/360*zoom*256,
           y:(1-Math.log(Math.tan(rad)+1/Math.cos(rad))/Math.PI)/2*zoom*256};
+}
+let mapModule=null,mapsCatalog=null;
+async function refreshMaps(){
+  try{
+    mapsCatalog=await api('maps');
+    const maps=(mapsCatalog.maps||[]).filter(m=>!m.error);
+    $('#vector-map-section').hidden=!maps.length;
+    if(!maps.length)return;
+    const sel=$('#map-select'),keep=sel.value;
+    sel.innerHTML=maps.map(m=>`<option value="${clean(m.file)}">${clean(m.title)} · z${Number(m.minzoom)}-${Number(m.maxzoom)}</option>`).join('');
+    if(maps.some(m=>m.file===keep))sel.value=keep;
+    await showSelectedMap();
+  }catch(err){$('#map-status').textContent='Map error: '+err.message;}
+}
+async function showSelectedMap(){
+  const info=(mapsCatalog?.maps||[]).find(m=>m.file===$('#map-select').value);if(!info)return;
+  $('#map-status').textContent='Loading…';
+  mapModule=mapModule||await import('/map.js');
+  const m=await mapModule.show($('#vector-map'),info,mapsCatalog,state.waypoints);
+  mapModule.onPick((lat,lon)=>{const f=$('#waypoint-form');f.latitude.value=lat.toFixed(6);f.longitude.value=lon.toFixed(6);f.name.focus();notice(`Picked ${lat.toFixed(5)}, ${lon.toFixed(5)}: name it and save`);});
+  m.once('idle',()=>{$('#map-status').textContent=`${(info.size/1048576).toFixed(1)} MB · ${info.name||'vector map'}`;});
 }
 async function renderOfflineTiles(){
   const box=$('#tile-map'),points=state.waypoints,info=state.status?.maps;
@@ -192,6 +301,7 @@ async function refresh(){
     const results=await Promise.all(keys.map(k=>api(k)));
     keys.forEach((k,i)=>state[k]=results[i]);
     renderSupplies();renderMessages();renderKnowledge();renderNotes();renderWaypoints();renderTelemetry();renderEvents();renderChecklist();
+    refreshLibrary();
   }catch(err){notice(err.message);}
 }
 async function action(path,method='POST',payload=null){
@@ -228,10 +338,15 @@ $('#message-form textarea[name="body"]').addEventListener('input',e=>{
   $('#message-bytes').textContent=length+' / 180 bytes';
   $('#message-bytes').className=length>180?'bad':'muted';
 });
+$('#use-model').addEventListener('change',()=>{modelChoiceTouched=true;});
 $('#knowledge-form').addEventListener('submit',async e=>{
   e.preventDefault();const f=Object.fromEntries(new FormData(e.target));
-  try { showSearchResults(await api('assistant','POST',{question:f.question,use_model:!!f.use_model})); }
-  catch(err){notice(err.message);}
+  const btn=$('#ask-btn'),useModel=!!f.use_model;
+  btn.disabled=true;btn.textContent=useModel?'Thinking…':'Searching…';
+  $('#knowledge-results').innerHTML=empty(useModel?'Searching the library, then asking the local model. On the Orin this can take up to a minute.':'Searching the library…');
+  try { showAnswer(await api('ask','POST',{question:f.question,use_model:useModel})); }
+  catch(err){$('#knowledge-results').innerHTML=empty(err.message);notice(err.message);}
+  finally{btn.disabled=false;btn.textContent='Ask';}
 });
 $('#auth-form').addEventListener('submit',async e=>{
   e.preventDefault();token=$('#token-field').value.trim();
@@ -243,9 +358,23 @@ $$('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{
   $$('.page').forEach(x=>x.classList.toggle('active',x.id===btn.dataset.tab));
   $('#page-title').textContent=btn.textContent.trim();
   if(btn.dataset.tab==='system' || btn.dataset.tab==='sensors')refresh();
-  if(btn.dataset.tab==='navigation')renderOfflineTiles();
+  if(btn.dataset.tab==='navigation'){renderOfflineTiles();refreshMaps();}
+  if(btn.dataset.tab==='knowledge')refreshLibrary();
+  if(btn.dataset.tab==='armory')refreshArmory();
 }));
 document.addEventListener('click',async e=>{
+  const cite=e.target.closest('[data-cite]');
+  if(cite){
+    e.preventDefault();
+    $$('.sources li.hit').forEach(x=>x.classList.remove('hit'));
+    const target=$('#src-'+Number(cite.dataset.cite));
+    if(target){target.classList.add('hit');target.scrollIntoView({behavior:'smooth',block:'center'});}
+    return;
+  }
+  const cat=e.target.closest('[data-armory-cat]');
+  if(cat){armoryFilter=cat.dataset.armoryCat;renderArmory();return;}
+  const cust=e.target.closest('[data-customise]');
+  if(cust){openCustomise(cust.dataset.customise);return;}
   const btn=e.target.closest('[data-action], [data-doc]');if(!btn)return;
   if(btn.dataset.doc){
     try{
@@ -275,7 +404,18 @@ document.addEventListener('click',async e=>{
     }
   }catch(err){notice(err.message);}
 });
+$('#custom-close').addEventListener('click',()=>{$('#armory-custom').hidden=true;});
+$('#custom-form').addEventListener('submit',async e=>{
+  e.preventDefault();if(!customPart)return;
+  const f=Object.fromEntries(new FormData(e.target));
+  const params=Object.fromEntries(Object.entries(f).filter(([k])=>k.startsWith('p_')).map(([k,v])=>[k.slice(2),Number(v)]));
+  const btn=$('#custom-btn');btn.disabled=true;btn.textContent=f.printer?'Building and slicing…':'Building…';
+  try{const name=await downloadPost('armory/render',{part:customPart.id,params,variant:f.variant||'',printer:f.printer||'',material:f.material});notice('Built '+name);}
+  catch(err){notice(err.message);}
+  finally{btn.disabled=false;btn.textContent='Build and download';}
+});
 $('#refresh-btn').addEventListener('click',refresh);
+$('#map-select').addEventListener('change',()=>showSelectedMap().catch(err=>notice(err.message)));
 $('#map-zoom-in').addEventListener('click',()=>{tileZoom=(tileZoom??12)+1;renderOfflineTiles();});
 $('#map-zoom-out').addEventListener('click',()=>{tileZoom=(tileZoom??12)-1;renderOfflineTiles();});
 $('#backup-btn').addEventListener('click',()=>fetchFile('backup','blackbox-backup.sqlite3').catch(e=>notice(e.message)));

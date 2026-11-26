@@ -1,0 +1,131 @@
+"""blackbox_up.py: runtime unpacking safety, Vault discovery and process-tree shutdown (S2 acceptance test K8).
+
+The end-to-end check with real kiwix-serve/Ollama/app is tools/launcher_smoke.py.
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+import zipfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+import blackbox_up  # noqa: E402
+
+
+def tar_with(path: Path, members):
+    with tarfile.open(path, "w:gz") as tar:
+        for name, kind, value in members:
+            info = tarfile.TarInfo(name)
+            if kind == "sym":
+                info.type, info.linkname = tarfile.SYMTYPE, value
+                tar.addfile(info)
+            elif kind == "dir":
+                info.type = tarfile.DIRTYPE
+                tar.addfile(info)
+            else:
+                info.size = len(value)
+                tar.addfile(info, io.BytesIO(value))
+
+
+class UnpackTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="launcher-"))
+        self.dest = self.tmp / "deep" / "dest"
+        self.dest.mkdir(parents=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_symlink_chain_cannot_escape(self):
+        archive = self.tmp / "evil.tar.gz"
+        tar_with(archive, [("p", "sym", "a/a/a/../../.."), ("a", "sym", "."), ("p/ESCAPED.txt", "file", b"x")])
+        with self.assertRaises(blackbox_up.LaunchError):
+            blackbox_up._extract_tar(archive, self.dest, "r:gz")
+        self.assertFalse(any(self.tmp.rglob("ESCAPED.txt")))
+
+    def test_absolute_parent_and_hardlink_escapes(self):
+        for members in ([("../x", "file", b"x")], [("/etc/x", "file", b"x")], [("l", "sym", "/etc")],
+                        [("d", "sym", ".."), ("d/x", "file", b"x")]):
+            archive = self.tmp / "e.tar.gz"
+            tar_with(archive, members)
+            with self.assertRaises(blackbox_up.LaunchError, msg=members):
+                blackbox_up._extract_tar(archive, self.dest, "r:gz")
+
+    def test_normal_archive_with_internal_symlink(self):
+        archive = self.tmp / "ok.tar.gz"
+        tar_with(archive, [("./", "dir", None), ("./bin/", "dir", None), ("./bin/tool", "file", b"#!/bin/sh\n"),
+                           ("./lib/", "dir", None), ("./lib/libx.so.1.2", "file", b"elf"),
+                           ("./lib/libx.so.1", "sym", "libx.so.1.2")])
+        blackbox_up._extract_tar(archive, self.dest, "r:gz")
+        self.assertEqual((self.dest / "lib" / "libx.so.1").read_bytes(), b"elf")
+
+    def test_zip_slip(self):
+        archive = self.tmp / "z.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("../../evil.txt", "x")
+        with self.assertRaises(blackbox_up.LaunchError):
+            blackbox_up._extract_zip(archive, self.dest)
+
+    def test_unpack_verifies_the_vault_record(self):
+        vault = self.tmp / "V"
+        (vault / "runtimes" / "linux-amd64").mkdir(parents=True)
+        archive = vault / "runtimes" / "linux-amd64" / "kiwix-tools_linux-x86_64-9.tar.gz"
+        tar_with(archive, [("kiwix-tools/kiwix-serve", "file", b"#!/bin/sh\necho hi\n")])
+        import hashlib
+        data = archive.read_bytes()
+        rec = {"path": "runtimes/linux-amd64/" + archive.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+        (vault / "vault.json").write_text(json.dumps({"kind": "blackbox-vault", "items": {"rt": {"files": [rec]}}}))
+        v = blackbox_up.Vault(vault)
+        rel, found = v.runtime("linux-amd64", "kiwix-tools")
+        dest = blackbox_up.unpack(v, rel, found, self.tmp / "cache")
+        self.assertIsNotNone(blackbox_up.find_binary(dest, "kiwix-serve"))
+        self.assertEqual(blackbox_up.unpack(v, rel, found, self.tmp / "cache"), dest)     # idempotent
+        archive.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        with self.assertRaises(blackbox_up.LaunchError):
+            blackbox_up.unpack(v, rel, found, self.tmp / "cache2")
+
+    def test_find_vault(self):
+        root = self.tmp / "drive"
+        (root / "BLACKBOX").mkdir(parents=True)
+        (root / "BLACKBOX" / "vault.json").write_text(json.dumps({"kind": "blackbox-vault", "items": {}}))
+        self.assertEqual(blackbox_up.find_vault(str(root)), (root / "BLACKBOX").resolve())
+        with self.assertRaises(blackbox_up.LaunchError):
+            blackbox_up.find_vault(str(self.tmp))
+
+
+@unittest.skipUnless(os.name == "posix", "process groups are POSIX; Windows uses a job object")
+class ShutdownTests(unittest.TestCase):
+    def test_stop_kills_grandchildren(self):
+        tmp = Path(tempfile.mkdtemp(prefix="launcher-stop-"))
+        try:
+            pidfile = tmp / "grandchild.pid"
+            code = ("import subprocess, sys, time; p = subprocess.Popen([sys.executable, '-c', "
+                    "'import time; time.sleep(120)']); open(sys.argv[1], 'w').write(str(p.pid)); time.sleep(120)")
+            svc = blackbox_up.Service("t", [sys.executable, "-c", code, str(pidfile)], dict(os.environ),
+                                      "http://127.0.0.1:9/", tmp / "t.log", 5)
+            svc.start(blackbox_up._WindowsJob())
+            deadline = time.monotonic() + 10
+            while not pidfile.exists() and time.monotonic() < deadline:
+                time.sleep(0.1)
+            grandchild = int(pidfile.read_text())
+            svc.stop()
+            time.sleep(0.5)
+            alive = Path(f"/proc/{grandchild}").exists() and "zombie" not in \
+                Path(f"/proc/{grandchild}/status").read_text(errors="ignore").lower()
+            self.assertFalse(alive, "grandchild survived stop()")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

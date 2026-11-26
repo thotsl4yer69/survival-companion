@@ -32,15 +32,24 @@ Add your own items in `forge\catalog.local.json`, in the same format as `catalog
 
 Items marked `[non-commercial]` in `plan` are fine for your own Vault. Never bundle them into a device you sell.
 
+### Make the library searchable, and add your own files
+
+```bat
+py -3 -m pip install --user libzim pypdf
+forge\forge.cmd add   E:\BLACKBOX "C:\Manuals\Generator.pdf" "C:\Manuals\Solar kit"
+forge\forge.cmd add   E:\BLACKBOX "C:\Prints\hose-barb.stl" --to prints
+forge\forge.cmd index E:\BLACKBOX
+```
+
+`add` copies your manuals (PDF, TXT, MD) into `docs\` and 3D-print files into `armory\user\`, with SHA-256 records like everything else. `index` extracts the text of every PDF inside the ZIMs (the zimgit survival manuals are PDFs that Kiwix itself cannot search) and of `docs\`, so BLACKBOX can cite them with page numbers. It only re-reads what changed, and an interrupted run leaves the previous index in place. `remove E:\BLACKBOX docs\Generator.pdf` takes an added file out again.
+
 ### Use the Vault on the desktop
 
 ```bat
-forge\forge.cmd env E:\BLACKBOX --shell setx
+py -3 blackbox_up.py --vault E:\BLACKBOX --open
 ```
 
-Run the `setx` lines it prints, then quit Ollama from the tray and reopen it. `ollama list` now shows the Vault models.
-
-For the library, unzip `E:\BLACKBOX\runtimes\windows-amd64\kiwix-tools_win-x86_64-3.8.1.zip`, run the printed `kiwix-serve` line, and open http://127.0.0.1:8790.
+This verifies and unpacks kiwix-serve and Ollama from the Vault's `runtimes\` folder into `%LOCALAPPDATA%\BLACKBOX`, starts them on 127.0.0.1 with the Vault models, starts BLACKBOX at http://127.0.0.1:8765 and opens it. If the Ollama desktop app is already running, BLACKBOX uses it; to make it see the Vault models, run the lines from `forge\forge.cmd env E:\BLACKBOX --shell setx` and restart Ollama. Ctrl+C stops everything.
 
 ## 2. Run on the Orin (JetPack 6)
 
@@ -59,6 +68,15 @@ ollama serve &  sleep 3 && ollama run qwen3:4b "How do I make water safe to drin
 ~/kiwix/kiwix-serve --address=127.0.0.1 --port=8790 "$V"/knowledge/zim/*.zim &   # library at http://127.0.0.1:8790
 ```
 
+Or let BLACKBOX do all of that (it unpacks the runtimes into `~/.cache/blackbox` and needs `zstd` for the Ollama archives):
+
+```bash
+python3 blackbox_up.py --vault "$V" --check     # show the plan
+python3 blackbox_up.py --vault "$V"             # kiwix-serve + Ollama (JetPack 6 build) + BLACKBOX
+```
+
+As a service: `sudo bash deploy/install_jetson.sh`, set `BLACKBOX_VAULT` in `/etc/blackbox/blackbox.env`, then `sudo systemctl enable --now blackbox-library.service`.
+
 For field use, mount the Vault read-only (`sudo mount -o remount,ro /media/$USER/BBVAULT`). That has been tested: Ollama serves and generates from a read-only Vault. Power cuts and stray writes then cannot damage the content.
 
 ## Commands
@@ -72,9 +90,12 @@ For field use, mount the Vault read-only (`sudo mount -o remount,ro /media/$USER
 | `status VAULT` | sizes by category, interrupted downloads, last verify | 0 |
 | `env VAULT --shell powershell\|cmd\|setx\|sh` | Field settings and the `kiwix-serve` command | 0 |
 | `manifest VAULT` | rewrite `MANIFEST.sha256` | 0 |
+| `index VAULT [--rebuild] [--docs-only]` | text index of PDFs inside ZIMs and `docs/` (needs `pypdf`, plus `libzim` for ZIMs) | 0 ok, 1 fail, 5 locked |
+| `add VAULT PATH... [--to docs\|prints] [--replace]` | copy your own files into the Vault with SHA-256 records | 0 ok, 1 refused, 3 no space |
+| `remove VAULT VAULT_PATH...` | delete files that `add` put there | 0 ok, 1 refused |
 
 What it writes at the Vault root: `vault.json` (index), `MANIFEST.sha256` (check with `sha256sum -c`), `PROVENANCE.tsv` (where every digest came from, licence, commercial flag) and `.forge/` (resume state, log, and a copy of Forge itself).
 
-Repair: if `verify` reports damage, run the same `fetch` again; it re-downloads only the damaged files. `fetch --deep` re-hashes everything instead of trusting `vault.json`.
+Repair: if `verify` reports damage, run the same `fetch` again; it re-downloads only the damaged files. A damaged index is rebuilt by `index --rebuild`; a damaged file of your own by `add … --replace`. `fetch --deep` re-hashes everything instead of trusting `vault.json`.
 
-Tests: `python -m unittest tests.test_forge` (set `FORGE_TEST_EXFAT=<folder on an exFAT drive>` to repeat them on exFAT; `FORGE_LIVE=1` adds real-internet tests, and `FORGE_TEST_OLLAMA_BIN=<ollama>` adds the real-Ollama check).
+Tests: `python -m unittest tests.test_forge tests.test_forge_index tests.test_library` (set `FORGE_TEST_EXFAT=<folder on an exFAT drive>` to repeat them on exFAT; `FORGE_LIVE=1` adds real-internet tests, and `FORGE_TEST_OLLAMA_BIN=<ollama>` adds the real-Ollama check).

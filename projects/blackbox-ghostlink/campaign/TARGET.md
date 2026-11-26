@@ -37,6 +37,34 @@ A custom offline survival command centre that is *prepared* on the Windows deskt
 | F14 | Portability | Stdlib only; source passes a Python 3.9 minimum-version check; Windows launcher `forge.cmd` provided |
 | F15 | No regressions | Existing v0.4.0 suite still passes |
 
+## S2 FIELD-KNOWLEDGE — acceptance tests
+
+| # | Test | Pass criterion |
+|---|---|---|
+| K1 | Library status | `GET /api/library/status`, run against a real `kiwix-serve`, a real Ollama and a real Vault, lists every served ZIM (title, article count), the document index (documents, passages), and the installed chat and embedding models. Any component that is down is reported as unavailable, and the endpoint still returns HTTP 200 |
+| K2 | PDF knowledge | `forge index` extracts text from PDFs inside ZIMs (zimgit) and from `knowledge/docs`. A question that only a zimgit PDF answers ("Giardia") retrieves that PDF's passage, with its title and page number |
+| K3 | Article knowledge | A question that a Wikipedia ZIM article answers retrieves a passage from that article through Kiwix full-text search |
+| K4 | Cited answers | With a real model, `POST /api/ask` returns an answer in which every `[n]` points to a returned source. Each sentence is support-checked against the passage it cites, and every number it states must appear in that passage. An answer with no valid citation is never shown as a model answer: the response falls back to an extractive answer and states why |
+| K5 | Degraded modes | Ollama down: an extractive cited answer with HTTP 200. kiwix-serve down: the document index and local notes still answer. No Vault: local Markdown only. No case returns HTTP 500 |
+| K6 | Source links | Every citation link opens with HTTP 200 through `/library/…`. HTML is sandboxed with a CSP `sandbox` that omits `allow-same-origin`, so it cannot read the app's token. PDFs open inline and support Range requests. Forged, expired and path-traversal links get 403 or 404. Only the configured local kiwix-serve and Vault are reachable |
+| K7 | Index safety | `forge index` is incremental: an unchanged ZIM is skipped. It is atomic: a run killed mid-way leaves the previous index usable. The index is recorded in `MANIFEST.sha256`, so `sha256sum -c` and `forge verify --strict` both pass |
+| K8 | Launcher | `blackbox_up.py` starts kiwix-serve from the Vault runtime, the app, and Ollama when Ollama is not already running. It waits for every service to report healthy, and Ctrl+C or SIGTERM stops every child. It works with a read-only Vault |
+| K9 | UI | In headless Chromium, the Ask panel shows the answer with clickable citations, and clicking one opens the source. No console errors. The app shell's CSP is unchanged |
+| K10 | Orin budget (bench) | On the Orin with qwen3:4b, an answer arrives in ≤ 60 s and the app plus kiwix-serve use ≤ 600 MB RSS (`tools/field_soak.py`) |
+
+## S3 ARMORY — acceptance tests
+
+| # | Test | Pass criterion |
+|---|---|---|
+| A1 | Library compiles | Every part in `armory/parts` renders with OpenSCAD at its default, minimum and maximum parameters into a closed mesh with consistent orientation and positive volume (`armory/build.py check`) |
+| A2 | Fits the printers | Every default part fits both build volumes: Flashforge Adventurer 5M (220 mm cube) and Anycubic Kobra S1 (250 mm cube). A part that is too big is reported and never sliced |
+| A3 | Pre-sliced | The OrcaSlicer CLI, using the vendored system profiles, slices every default part for both printers in PLA and PETG. Each G-code names the correct printer model and reports print time and filament weight |
+| A4 | Ledger | Every published file has a row in `LEDGER.tsv` (part, SHA-256, licence, commercial flag, author, version, source SHA-256) and a Vault record. `forge verify --strict` passes after publishing, including after a partial rebuild |
+| A5 | Custom parts | `POST /api/armory/render` with valid parameters returns a checked STL, or G-code for a named printer, built on this machine. Out-of-range, unknown and non-numeric parameters get 400. With no OpenSCAD installed the response is 503 with the install hint |
+| A6 | Own files | Files added with `forge add --to prints` are listed in the ARMORY tab and can be downloaded |
+| A7 | UI | In headless Chromium the ARMORY tab shows every part with its preview, and print time and weight for each printer. STL and G-code downloads work, a customised part builds and downloads, and there are no console errors |
+| A8 | Bench (owner) | The hose barb coupler, the guy-line tensioner and the field node case print on both printers. Measured dimensions are within ±0.3 mm of the model, and the case lid fits |
+
 ## Constraints
 
 - Zero mandatory third-party Python dependencies (project principle since v0.1).

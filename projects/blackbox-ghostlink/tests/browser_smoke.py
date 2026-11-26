@@ -22,7 +22,10 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         port=unused_port()
         env=dict(os.environ,BLACKBOX_DB=str(Path(td)/'test.sqlite3'),BLACKBOX_HOST='127.0.0.1',
-                 BLACKBOX_PORT=str(port),BLACKBOX_TOKEN='browser-e2e-token-long-123456789',BLACKBOX_NODE_KEY='e2e-node-key')
+                 BLACKBOX_PORT=str(port),BLACKBOX_TOKEN='browser-e2e-token-long-123456789',BLACKBOX_NODE_KEY='e2e-node-key',
+                 # no Vault/kiwix/Ollama: this test covers the base dashboard (tests/browser_ask.py covers the library)
+                 BLACKBOX_VAULT='',BLACKBOX_KIWIX_URL=f'http://127.0.0.1:{unused_port()}',
+                 BLACKBOX_OLLAMA_URL=f'http://127.0.0.1:{unused_port()}')
         process=subprocess.Popen([sys.executable,str(ROOT/'app.py')],env=env,cwd=ROOT,
                                  stdout=subprocess.PIPE,stderr=subprocess.PIPE)
         try:
@@ -34,7 +37,8 @@ def main():
                 except Exception:time.sleep(.1)
             else:raise RuntimeError('Server did not start')
             with sync_playwright() as p:
-                browser=p.chromium.launch(headless=True,executable_path='/usr/bin/chromium',args=['--no-sandbox'])
+                exe=os.environ.get('BLACKBOX_CHROMIUM') or ('/usr/bin/chromium' if os.path.exists('/usr/bin/chromium') else None)
+                browser=p.chromium.launch(headless=True,executable_path=exe,args=['--no-sandbox','--no-proxy-server'])
                 page=browser.new_page(viewport={'width':1440,'height':900})
                 errors=[]
                 page.on('pageerror',lambda err:errors.append(str(err)))
@@ -42,7 +46,7 @@ def main():
                 assert page.locator('#auth-gate').is_visible()
                 page.fill('#token-field','browser-e2e-token-long-123456789')
                 page.click('#auth-form button')
-                page.wait_for_function("document.querySelector('#m-service').textContent === 'ONLINE'")
+                page.wait_for_selector("#m-service:text-is('ONLINE')")
                 assert not page.locator('#auth-gate').is_visible()
                 page.click('[data-tab="supplies"]')
                 page.fill('#supply-form input[name="name"]','QA actual value')
@@ -60,13 +64,13 @@ def main():
                 page.fill('#token-field','browser-e2e-token-long-123456789')
                 page.click('#auth-form button')
                 page.click('[data-tab="overview"]')
-                page.screenshot(path=str(ROOT/'dashboard_preview.png'),full_page=True)
+                page.screenshot(path=str(Path(td)/'dashboard_preview.png'),full_page=True)
                 phone=browser.new_page(viewport={'width':390,'height':844},device_scale_factor=1)
                 phone.goto(f'http://127.0.0.1:{port}',wait_until='networkidle')
                 phone.fill('#token-field','browser-e2e-token-long-123456789')
                 phone.click('#auth-form button')
-                phone.wait_for_function("document.querySelector('#m-service').textContent === 'ONLINE'")
-                phone.screenshot(path=str(ROOT/'dashboard_mobile_preview.png'),full_page=True)
+                phone.wait_for_selector("#m-service:text-is('ONLINE')")
+                phone.screenshot(path=str(Path(td)/'dashboard_mobile_preview.png'),full_page=True)
                 assert not errors, errors
                 print('Browser smoke PASS: authentication, inventory, knowledge, lock, desktop/mobile, no JS errors')
                 browser.close()

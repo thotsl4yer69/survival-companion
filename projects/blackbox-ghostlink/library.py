@@ -1,0 +1,1340 @@
+#!/usr/bin/env python3
+"""BLACKBOX FIELD-KNOWLEDGE: retrieval over the offline Vault and cited local-model answers.
+
+Standard library only. Three kinds of source feed every answer:
+
+* the operator's own Markdown notes (the app's knowledge store),
+* the Vault document index: text that `forge index` extracted from PDFs inside
+  ZIMs (for example zimgit survival manuals) and from the Vault's docs/ folder,
+* Kiwix full-text search across every ZIM that the local kiwix-serve publishes.
+
+Passages from all three are ranked together (BM25, plus embeddings when an
+embedding model is installed). They are numbered, and a local Ollama model is
+asked to answer only from them. A model answer is accepted only when its
+citations check out. Otherwise the reply falls back to an extractive answer
+built from the passages themselves and says why.
+"""
+from __future__ import annotations
+
+import base64
+import concurrent.futures
+import contextlib
+import hashlib
+import hmac
+import http.client
+import ipaddress
+import json
+import math
+import platform
+import os
+import re
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+from collections import Counter
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+DOC_INDEX_SCHEMA = 1
+DOC_INDEX_REL = "knowledge/index/documents.sqlite3"
+DEFAULT_KIWIX_URL = "http://127.0.0.1:8790"
+DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
+# qwen3:4b is the Orin default (2.5 GB resident). Larger models first only if the operator configures them.
+CHAT_PREFERENCE = ("qwen3:4b", "qwen3.5:4b", "qwen3:8b", "gemma4:e4b", "qwen3:1.7b")
+EMBED_PREFERENCE = ("nomic-embed-text:latest", "all-minilm:22m", "all-minilm:latest")
+NOT_COVERED = "The library does not cover this."
+LINK_TTL = 12 * 3600
+MAP_LINK_TTL = 7 * 24 * 3600          # a map stays open on a field screen for days
+PASSAGE_TARGET = 900
+PASSAGE_MAX = 1400
+MAX_ARTICLE_BYTES = 3 << 20
+MAX_ANSWER_CHARS = 4000
+
+STOPWORDS = frozenset("""
+a about above after again against all also am an and any are as at be because been before being below between
+both but by can could did do does doing down during each else few for from further get got had has have having
+he her here hers him his how i if in into is it its itself just let me more most my no nor not now of off on once
+only or other our ours out over own same she should so some such than that the their theirs them then there
+these they this those through to too under until up upon us very was we were what when where which while who
+whom why will with would you your yours yourself tell explain please need want know way ways best thing things
+made make makes many much describe give list show
+""".split())
+WORD = re.compile(r"[^\W_]+", re.UNICODE)
+NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
+REF = re.compile(r"\[\s*(\d{1,3}(?:\s*[,;]\s*\d{1,3})*)\s*\]")
+THINK = re.compile(r"<think>.*?</think>", re.S | re.I)
+
+
+class ServiceError(Exception):
+    """A local service (kiwix-serve, Ollama, the index) is unreachable or answered badly."""
+
+
+class Busy(Exception):
+    """Too many questions are already being answered."""
+
+
+# --------------------------------------------------------------------------- local HTTP
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+# Never inherit HTTP(S)_PROXY for loopback services (it would forward private prompts) and never follow redirects.
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+NETWORK_ERRORS = (urllib.error.URLError, OSError, http.client.HTTPException, ValueError)
+
+
+def check_local_url(url: str, label: str) -> str:
+    """Accept http://localhost:port or a private/loopback IP. Returns the normalised base URL."""
+    parts = urllib.parse.urlsplit(str(url).strip())
+    if parts.scheme != "http" or not parts.hostname or parts.username or parts.password or \
+            parts.query or parts.fragment or parts.path not in ("", "/"):
+        raise ValueError(f"{label} must be a plain http://host:port address")
+    if parts.hostname != "localhost":
+        try:
+            addr = ipaddress.ip_address(parts.hostname)
+        except ValueError:
+            raise ValueError(f"{label} must use localhost or a numeric private address") from None
+        if not (addr.is_loopback or addr.is_private or addr.is_link_local):
+            raise ValueError(f"{label} must be on this machine or the private local network")
+    try:
+        port = parts.port
+    except ValueError:
+        raise ValueError(f"{label} has an invalid port") from None
+    if port == 0:
+        raise ValueError(f"{label} has an invalid port")
+    return f"http://{parts.netloc}"
+
+
+def http_request(url: str, *, data: Optional[bytes] = None, headers: Optional[dict] = None, timeout: float = 10,
+                 max_bytes: int = 8 << 20, truncate: bool = False) -> Tuple[int, dict, bytes]:
+    """One loopback request. Returns (status, headers, body); HTTP errors are returned, not raised."""
+    req = urllib.request.Request(url, data=data, headers=headers or {}, method="POST" if data is not None else "GET")
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            body = resp.read(max_bytes + 1)
+            status, hdrs = resp.status, dict(resp.headers.items())
+    except urllib.error.HTTPError as err:
+        try:
+            body = err.read(65536) if err.fp else b""
+        except NETWORK_ERRORS:
+            body = b""
+        return err.code, dict(err.headers.items()) if err.headers else {}, body
+    except NETWORK_ERRORS as err:
+        raise ServiceError(f"{urllib.parse.urlsplit(url).netloc} unreachable: {getattr(err, 'reason', err)}") from None
+    if len(body) > max_bytes:
+        if not truncate:
+            raise ServiceError(f"response from {urllib.parse.urlsplit(url).netloc} exceeds {max_bytes} bytes")
+        body = body[:max_bytes]
+    return status, hdrs, body
+
+
+def parse_xml(raw: bytes) -> ET.Element:
+    lowered = raw.lower()
+    if b"<!doctype" in lowered or b"<!entity" in lowered:
+        raise ServiceError("refused XML containing a DTD")
+    try:
+        return ET.fromstring(raw)
+    except ET.ParseError as err:
+        raise ServiceError(f"malformed XML: {err}") from None
+
+
+def parse_json(raw: bytes) -> dict:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ServiceError("malformed JSON from local service") from None
+    if not isinstance(data, dict):
+        raise ServiceError("unexpected JSON from local service")
+    return data
+
+
+# --------------------------------------------------------------------------- text
+
+def stem(word: str) -> str:
+    """A deliberately small suffix stripper; applied identically to questions and passages."""
+    if len(word) > 4 and word.endswith("ies"):
+        word = word[:-3] + "y"
+    elif len(word) > 4 and word.endswith("sses"):
+        word = word[:-2]
+    elif len(word) > 3 and word.endswith("s") and not word.endswith(("ss", "us", "is")):
+        word = word[:-1]
+    if len(word) > 5 and word.endswith("ing"):
+        word = word[:-3]
+    elif len(word) > 4 and word.endswith("ed"):
+        word = word[:-2]
+    elif len(word) > 6 and word.endswith("ation"):
+        word = word[:-5]
+    return word
+
+
+def content_words(text: str, limit: int = 16) -> List[str]:
+    """Distinct unstemmed words for engines that stem on their own (Xapian, FTS5 porter)."""
+    out: List[str] = []
+    seen = set()
+    for w in WORD.findall(text.lower()):
+        if w in STOPWORDS or (len(w) < 2 and not w.isdigit()) or w in seen:
+            continue
+        seen.add(w)
+        out.append(w)
+        if len(out) >= limit:
+            break
+    return out
+
+
+def terms(text: str) -> List[str]:
+    return [stem(w) for w in WORD.findall(text.lower()) if w not in STOPWORDS and (len(w) > 1 or w.isdigit())]
+
+
+NUMBER_WORDS = {w: str(i) for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+    "seventeen eighteen nineteen twenty".split())}
+NUMBER_WORDS.update({"thirty": "30", "forty": "40", "fifty": "50", "sixty": "60", "seventy": "70", "eighty": "80",
+                     "ninety": "90", "hundred": "100", "thousand": "1000", "half": "0.5", "once": "1", "twice": "2"})
+
+
+AMBIGUOUS_NUMBER_WORDS = {"zero", "one", "once", "half"}     # "one of the ways", "once boiling": not quantities
+
+
+def numbers(text: str, *, source: bool = True) -> set:
+    """Numbers in a text. Sources also count number words; answers skip the ambiguous ones."""
+    words = {NUMBER_WORDS[w] for w in WORD.findall(text.lower())
+             if w in NUMBER_WORDS and (source or w not in AMBIGUOUS_NUMBER_WORDS)}
+    text = re.sub(r"(?<=\d),(?=\d{3}\b)", "", text)
+    return words | {n.replace(",", ".").rstrip("0").rstrip(".") if "." in n.replace(",", ".") else n
+            for n in NUMBER.findall(text)}
+
+
+def squash(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|etc|approx|vs|cf|ca|Dr|Mr|Mrs|Ms|No|Fig|St|Mt|incl|min|max)\.)$",
+                          re.I)
+
+
+def split_sentences(text: str) -> List[str]:
+    out: List[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # "… done. [2] Next" -> "… done [2]. Next": a citation after the full stop belongs to that sentence
+        line = re.sub(r"([.!?])\s*((?:\[\s*\d{1,3}(?:\s*[,;]\s*\d{1,3})*\s*\]\s*)+)",
+                      lambda m: " " + m.group(2).strip() + m.group(1) + " ", line)
+        line = re.sub(r"\s+", " ", line).strip()
+        pending = ""
+        first = len(out)
+        for part in re.split(r"(?<=[.!?])\s+(?=[\"'(]?[A-Z0-9])", line):
+            part = part.strip()
+            if not part:
+                continue
+            if re.fullmatch(r"\d{1,3}[.)]", part):      # "1." of a numbered list is not a sentence
+                pending = part + " "
+                continue
+            if len(out) > first and ABBREVIATION.search(out[-1]):
+                out[-1] = out[-1] + " " + pending + part    # "e.g. A ceramic filter" is one sentence
+            else:
+                out.append(pending + part)
+            pending = ""
+        if pending:
+            out.append(pending.strip())
+    return out
+
+
+def split_passages(text: str, target: int = PASSAGE_TARGET, hard: int = PASSAGE_MAX) -> List[str]:
+    """Greedy packing of paragraphs (blank-line separated) into passages near `target` characters."""
+    paragraphs = [squash(p) for p in re.split(r"\n\s*\n", text) if p.strip()]
+    out: List[str] = []
+    buf = ""
+    for para in paragraphs:
+        pieces = [para]
+        if len(para) > hard:
+            pieces, cur = [], ""
+            for sentence in re.split(r"(?<=[.!?])\s+", para):
+                while len(sentence) > hard:            # no sentence breaks at all (tables, lists)
+                    cut = sentence.rfind(" ", 0, hard)
+                    cut = cut if cut > target // 2 else hard
+                    if cur:
+                        pieces.append(cur)
+                        cur = ""
+                    pieces.append(sentence[:cut].strip())
+                    sentence = sentence[cut:].strip()
+                if cur and len(cur) + 1 + len(sentence) > target:
+                    pieces.append(cur)
+                    cur = sentence
+                else:
+                    cur = f"{cur} {sentence}".strip()
+            if cur:
+                pieces.append(cur)
+        for piece in pieces:
+            if buf and len(buf) + 2 + len(piece) > target and len(buf) >= 200:
+                out.append(buf)
+                buf = piece
+            else:
+                buf = f"{buf}\n\n{piece}" if buf else piece
+    if buf:
+        out.append(buf)
+    return [p for p in out if len(WORD.findall(p)) >= 6]
+
+
+class _TextExtractor(HTMLParser):
+    SKIP = {"script", "style", "noscript", "template", "svg", "math", "head", "nav", "footer", "button",
+            "select", "form", "iframe", "object", "video", "audio"}
+    VOID = {"br", "img", "hr", "input", "meta", "link", "wbr", "area", "base", "col", "embed", "source",
+            "track", "param"}
+    BLOCK = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "dd", "dt", "section", "article",
+             "blockquote", "pre", "table", "ul", "ol", "caption", "figcaption", "td", "th", "main", "header",
+             "details", "summary", "dl", "aside", "figure"}
+    NOISE = re.compile(r"\b(reference|references|reflist|mw-ref|navbox|vertical-navbox|metadata|noprint|"
+                       r"mw-editsection|hatnote|sistersitebox|mw-cite-backlink|catlinks|mw-jump-link)\b")
+    HEADINGS = {"h1", "h2", "h3", "h4"}
+
+    def __init__(self, limit: int):
+        super().__init__(convert_charrefs=True)
+        self.limit = limit
+        self.size = 0
+        self.skip_tag: Optional[str] = None
+        self.skip_depth = 0
+        self.heading = ""
+        self.in_heading: Optional[str] = None
+        self.hbuf: List[str] = []
+        self.buf: List[str] = []
+        self.blocks: List[Tuple[str, str]] = []
+        self.title = ""
+        self.in_title = False
+
+    def _flush(self):
+        text = squash("".join(self.buf))
+        self.buf = []
+        if text:
+            self.blocks.append((self.heading, text))
+            self.size += len(text)
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "title":
+            self.in_title = True
+            return
+        if self.skip_tag:
+            if tag == self.skip_tag:
+                self.skip_depth += 1
+            return
+        if tag in self.VOID:
+            if tag == "br":
+                self.buf.append(" ")
+            return
+        cls = ""
+        for key, value in attrs:
+            if key in ("class", "role") and value:
+                cls += " " + value
+        if tag in self.SKIP or (cls and self.NOISE.search(cls)) or (tag == "sup" and "reference" in cls):
+            self.skip_tag, self.skip_depth = tag, 1
+            return
+        if tag in self.HEADINGS:
+            self._flush()
+            self.in_heading, self.hbuf = tag, []
+        elif tag in self.BLOCK:
+            self._flush()
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
+            return
+        if self.skip_tag:
+            if tag == self.skip_tag:
+                self.skip_depth -= 1
+                if self.skip_depth == 0:
+                    self.skip_tag = None
+            return
+        if self.in_heading and tag == self.in_heading:
+            self.heading = squash("".join(self.hbuf))[:160]
+            self.in_heading = None
+        elif tag in self.BLOCK:
+            self._flush()
+
+    def handle_data(self, data):
+        if self.in_title:
+            if len(self.title) < 300:
+                self.title += data
+            return
+        if self.skip_tag or self.size >= self.limit:
+            return
+        if self.in_heading:
+            self.hbuf.append(data)
+        else:
+            self.buf.append(data)
+
+
+def html_blocks(raw: bytes, limit: int = 400_000) -> Tuple[str, List[Tuple[str, str]]]:
+    """(page title, [(section heading, paragraph text)]) from an HTML page, without scripts or navigation."""
+    text = raw.decode("utf-8", errors="replace")
+    parser = _TextExtractor(limit)
+    try:
+        parser.feed(text)
+        parser.close()
+    except (AssertionError, ValueError):
+        pass
+    parser._flush()
+    return squash(parser.title), parser.blocks
+
+
+# --------------------------------------------------------------------------- passages
+
+class Passage:
+    __slots__ = ("kind", "title", "source", "text", "page", "ref", "score", "doc_key", "heading", "boost")
+
+    def __init__(self, kind: str, title: str, source: str, text: str, ref: dict, *, page: Optional[int] = None,
+                 heading: str = ""):
+        self.kind = kind          # local | document | article
+        self.title = title
+        self.source = source      # book or collection title shown to the operator
+        self.text = text
+        self.page = page
+        self.ref = ref
+        self.score = 0.0
+        self.heading = heading
+        self.boost = 1.0
+        self.doc_key = json.dumps({k: v for k, v in ref.items() if k != "page"}, sort_keys=True)
+
+    def label(self) -> str:
+        parts = [self.title]
+        if self.heading and self.heading.lower() != self.title.lower():
+            parts.append(self.heading)
+        where = self.source + (f", page {self.page}" if self.page else "")
+        return " — ".join(parts) + (f" ({where})" if where else "")
+
+
+def bm25_rank(question_terms: Sequence[str], passages: List[Passage], k1: float = 1.4, b: float = 0.6) -> None:
+    if not passages:
+        return
+    docs = [terms(p.text) + terms(p.title) * 2 + terms(p.heading) for p in passages]
+    n = len(docs)
+    avgdl = (sum(len(d) for d in docs) / n) or 1.0
+    df: Counter = Counter()
+    for d in docs:
+        df.update(set(d))
+    query = list(dict.fromkeys(question_terms))
+    for p, d in zip(passages, docs):
+        tf = Counter(d)
+        dl = len(d) or 1
+        score, matched = 0.0, 0
+        for t in query:
+            f = tf.get(t)
+            if not f:
+                continue
+            matched += 1
+            idf = math.log(1 + (n - df[t] + 0.5) / (df[t] + 0.5))
+            score += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / avgdl))
+        coverage = matched / len(query) if query else 0.0
+        p.score = score * (0.5 + coverage) * p.boost
+
+
+def cosine(a: Sequence[float], b: Sequence[float]) -> float:
+    dot = sum(x * y for x, y in zip(a, b))
+    na = math.sqrt(sum(x * x for x in a))
+    nb = math.sqrt(sum(y * y for y in b))
+    return dot / (na * nb) if na and nb else 0.0
+
+
+# --------------------------------------------------------------------------- services
+
+class KiwixClient:
+    ATOM = "{http://www.w3.org/2005/Atom}"
+
+    def __init__(self, base_url: str = DEFAULT_KIWIX_URL, timeout: float = 8.0):
+        self.base = check_local_url(base_url, "Kiwix address")
+        self.timeout = timeout
+        self._books: Optional[List[dict]] = None
+        self._books_at = 0.0
+        self._unsearchable: set = set()
+        self._counts: Dict[tuple, int] = {}
+        self._lock = threading.Lock()
+
+    def books(self, max_age: float = 60.0) -> List[dict]:
+        with self._lock:
+            if self._books is not None and time.monotonic() - self._books_at < max_age:
+                return self._books
+        status, _, raw = http_request(self.base + "/catalog/v2/entries?count=-1", timeout=self.timeout,
+                                      max_bytes=32 << 20)
+        if status != 200:
+            raise ServiceError(f"kiwix-serve catalogue answered HTTP {status}")
+        root = parse_xml(raw)
+        a = self.ATOM
+        books = []
+        for entry in root.findall(a + "entry"):
+            uid = (entry.findtext(a + "id") or "").strip()
+            uid = uid[9:] if uid.startswith("urn:uuid:") else uid
+            href = ""
+            for link in entry.findall(a + "link"):
+                if link.get("type") == "text/html":
+                    href = link.get("href") or ""
+            match = re.fullmatch(r"/content/([^/?#]+)/?", href)
+            if not uid or not match:
+                continue
+            tags = entry.findtext(a + "tags") or ""
+
+            def num(tag):
+                try:
+                    return int(entry.findtext(a + tag) or 0)
+                except ValueError:
+                    return 0
+            books.append({"id": uid, "book": urllib.parse.unquote(match.group(1)),
+                          "name": entry.findtext(a + "name") or "", "title": squash(entry.findtext(a + "title") or ""),
+                          "summary": squash(entry.findtext(a + "summary") or ""),
+                          "language": entry.findtext(a + "language") or "",
+                          "category": entry.findtext(a + "category") or "", "tags": tags,
+                          "articles": num("articleCount"), "media": num("mediaCount"),
+                          "fulltext": "_ftindex:no" not in tags})
+        with self._lock:
+            self._books, self._books_at = books, time.monotonic()
+        return books
+
+    def book(self, name: str) -> Optional[dict]:
+        for b in self.books():
+            if b["book"] == name:
+                return b
+        return None
+
+    def search(self, words: Sequence[str], limit: int = 10) -> List[dict]:
+        """Kiwix full-text search joins words with AND, so a long question finds nothing. Count each word's
+        hits, drop words that match nothing, then drop the most common words until the query finds enough."""
+        books = [b for b in self.books() if b["id"] not in self._unsearchable]
+        groups: Dict[str, List[str]] = {}
+        for b in books:
+            groups.setdefault(b["language"] or "-", []).append(b["id"])
+        hits: List[dict] = []
+        for ids in groups.values():
+            hits.extend(self._relaxed(list(words)[:12], ids, limit))
+        return hits
+
+    def _relaxed(self, words: List[str], ids: List[str], limit: int) -> List[dict]:
+        counts = {w: self.count(w, ids) for w in words}
+        ordered = sorted((w for w in words if counts[w] > 0), key=lambda w: counts[w])[:6]
+        found: List[dict] = []
+        seen = set()
+        for size in range(len(ordered), 0, -1):
+            for hit in self._search(" ".join(ordered[:size]), ids, limit):
+                key = (hit["book"], hit["path"])
+                if key not in seen:
+                    seen.add(key)
+                    hit["rank"] *= size / len(ordered)      # hits matching more words rank higher
+                    found.append(hit)
+            if len(found) >= min(limit, 4):
+                break
+        return found[:limit * 2]
+
+    def count(self, word: str, ids: List[str]) -> int:
+        key = (word, tuple(ids))
+        with self._lock:
+            cached = self._counts.get(key)
+        if cached is not None:
+            return cached
+        params = [("pattern", word), ("format", "xml"), ("pageLength", "1")] + [("books.id", i) for i in ids]
+        status, _, raw = http_request(self.base + "/search?" + urllib.parse.urlencode(params),
+                                      timeout=self.timeout, max_bytes=1 << 20)
+        total = 0
+        if status == 200:
+            channel = parse_xml(raw).find("channel")
+            text = channel.findtext("{http://a9.com/-/spec/opensearch/1.1/}totalResults") if channel is not None else None
+            try:
+                total = int((text or "0").replace(",", ""))
+            except ValueError:
+                total = 0
+        elif status == 400 and len(ids) > 1:
+            total = sum(self.count(word, [i]) for i in ids[:60])
+        elif status not in (400, 404):
+            raise ServiceError(f"kiwix-serve search answered HTTP {status}")
+        with self._lock:
+            if len(self._counts) > 4096:
+                self._counts.clear()
+            self._counts[key] = total
+        return total
+
+    def _search(self, query: str, ids: List[str], limit: int) -> List[dict]:
+        params = [("pattern", query), ("format", "xml"), ("pageLength", str(limit))] + [("books.id", i) for i in ids]
+        status, _, raw = http_request(self.base + "/search?" + urllib.parse.urlencode(params),
+                                      timeout=self.timeout, max_bytes=8 << 20)
+        if status == 400 and len(ids) > 1:
+            # One book without a full-text index (or a language mix) fails a multi-book search: split it.
+            out: List[dict] = []
+            for uid in ids[:60]:
+                out.extend(self._search(query, [uid], max(3, limit // 2)))
+            return sorted(out, key=lambda h: -h["rank"])[:limit * 2]
+        if status == 400:
+            self._unsearchable.update(ids)
+            return []
+        if status != 200:
+            raise ServiceError(f"kiwix-serve search answered HTTP {status}")
+        channel = parse_xml(raw).find("channel")
+        if channel is None:
+            return []
+        hits = []
+        items = channel.findall("item")
+        for pos, item in enumerate(items):
+            link = (item.findtext("link") or "").strip()
+            match = re.fullmatch(r"/content/([^/?#]+)/([^?#]+)", link)
+            if not match:
+                continue
+            desc = item.find("description")
+            snippet = squash("".join(desc.itertext())) if desc is not None else ""
+            hits.append({"book": urllib.parse.unquote(match.group(1)), "path": match.group(2),
+                         "title": squash(item.findtext("title") or ""),
+                         "book_title": squash(item.findtext("book/title") or ""), "snippet": snippet[:600],
+                         "rank": 1.0 - pos / max(len(items), 1)})
+        return hits
+
+    def content_url(self, book: str, path: str) -> str:
+        """`path` is already percent-encoded (as kiwix-serve publishes it)."""
+        return f"{self.base}/content/{urllib.parse.quote(book, safe='')}/{path}"
+
+    def article(self, book: str, path: str) -> Tuple[str, List[Tuple[str, str]]]:
+        status, headers, raw = http_request(self.content_url(book, path), timeout=self.timeout,
+                                            max_bytes=MAX_ARTICLE_BYTES, truncate=True)
+        if status != 200:
+            raise ServiceError(f"kiwix-serve article answered HTTP {status}")
+        ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
+        if "html" not in ctype.lower():
+            return "", []
+        return html_blocks(raw)
+
+    def open(self, book: str, path: str, range_header: Optional[str] = None):
+        """Streaming GET for the content proxy. Returns the response (any status)."""
+        headers = {"Range": range_header} if range_header else {}
+        req = urllib.request.Request(self.content_url(book, path), headers=headers)
+        try:
+            return _OPENER.open(req, timeout=30)
+        except urllib.error.HTTPError as err:
+            return err
+        except NETWORK_ERRORS as err:
+            raise ServiceError(f"kiwix-serve unreachable: {getattr(err, 'reason', err)}") from None
+
+
+class DocIndex:
+    """Read-only access to the Vault document index written by `forge index`."""
+
+    query_seconds = 8.0
+
+    def __init__(self, path: Optional[Path]):
+        self.path = Path(path) if path else None
+
+    def present(self) -> bool:
+        return bool(self.path and self.path.is_file())
+
+    def connect(self) -> sqlite3.Connection:
+        if not self.present():
+            raise ServiceError("document index not built (run: forge index <vault>)")
+        uri = "file:" + urllib.parse.quote(str(self.path)) + "?mode=ro"
+        if not os.access(str(self.path.parent), os.W_OK):
+            uri += "&immutable=1"   # read-only Vault mount: no locking, no journal checks
+        try:
+            con = sqlite3.connect(uri, uri=True, timeout=5)
+            with contextlib.suppress(sqlite3.Error):
+                con.execute("PRAGMA trusted_schema=OFF")
+            kinds = dict(con.execute("SELECT name, type FROM sqlite_master WHERE name IN "
+                                     "('meta','sources','docs','passages')").fetchall())
+            if any(kinds.get(n) != "table" for n in ("meta", "sources", "docs", "passages")):
+                con.close()
+                raise ServiceError("document index is malformed; rebuild with: forge index <vault> --rebuild")
+            row = con.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+        except sqlite3.Error as err:
+            raise ServiceError(f"document index unreadable: {err}") from None
+        if not row or str(row[0]) != str(DOC_INDEX_SCHEMA):
+            con.close()
+            raise ServiceError("document index has an unsupported schema; rebuild with: forge index <vault>")
+        deadline = [time.monotonic() + self.query_seconds]
+        con.set_progress_handler(lambda: 1 if time.monotonic() > deadline[0] else 0, 1000)
+        return con
+
+    def stats(self) -> dict:
+        con = self.connect()
+        try:
+            meta = dict(con.execute("SELECT key,value FROM meta").fetchall())
+            docs = con.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
+            passages = con.execute("SELECT SUM(passages) FROM sources").fetchone()[0] or 0
+            sources = con.execute("SELECT COUNT(*) FROM sources").fetchone()[0]
+            textless = con.execute("SELECT COUNT(*) FROM docs WHERE status NOT IN ('ok','plain')").fetchone()[0]
+        except sqlite3.Error as err:
+            raise ServiceError(f"document index unreadable: {err}") from None
+        finally:
+            con.close()
+        return {"documents": docs, "passages": passages, "sources": sources, "without_text": textless,
+                "built_utc": meta.get("built_utc", ""), "forge_version": meta.get("forge_version", "")}
+
+    def search(self, words: Sequence[str], limit: int = 30) -> List[Passage]:
+        tokens = [w.replace('"', "") for w in words if w.strip('"')][:16]
+        if not tokens:
+            return []
+        expression = " OR ".join(f'"{t}"' for t in tokens)
+        con = self.connect()
+        try:
+            rows = con.execute(
+                "SELECT hit.text, hit.page, docs.path, docs.title, docs.author, sources.kind, sources.source, "
+                "sources.book, sources.book_uuid, sources.book_title FROM "
+                "(SELECT text, page, doc_id, bm25(passages) AS rank FROM passages WHERE passages MATCH ? "
+                "ORDER BY rank LIMIT ?) AS hit JOIN docs ON docs.id = hit.doc_id "
+                "JOIN sources ON sources.source = docs.source ORDER BY hit.rank", (expression, limit)).fetchall()
+        except sqlite3.Error as err:
+            raise ServiceError(f"document index search failed: {err}") from None
+        finally:
+            con.close()
+        out = []
+        for text, page, path, title, author, kind, source, book, uuid, book_title in rows:
+            if kind == "zim":
+                ref = {"kind": "zim", "book": book, "uuid": uuid, "path": quote_entry(path)}
+            else:
+                ref = {"kind": "file", "path": source}
+            if page:
+                ref["page"] = int(page)
+            shown = book_title or ("Vault document" if kind == "file" else book)
+            if author:
+                shown = f"{shown}; {author}"
+            out.append(Passage("document", title, shown, text, ref, page=int(page) if page else None))
+        return out
+
+
+class OllamaClient:
+    def __init__(self, base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 240.0):
+        self.base = check_local_url(base_url, "Ollama address")
+        self.timeout = timeout
+        self._caps: Dict[str, List[str]] = {}
+
+    def _post(self, path: str, body: dict, timeout: float) -> Tuple[int, dict]:
+        status, _, raw = http_request(self.base + path, data=json.dumps(body).encode("utf-8"),
+                                      headers={"Content-Type": "application/json"}, timeout=timeout,
+                                      max_bytes=16 << 20)
+        try:
+            return status, parse_json(raw)
+        except ServiceError:
+            if status == 200:
+                raise
+            return status, {"error": raw[:200].decode("utf-8", "replace")}
+
+    def models(self) -> List[dict]:
+        status, _, raw = http_request(self.base + "/api/tags", timeout=5, max_bytes=4 << 20)
+        if status != 200:
+            raise ServiceError(f"Ollama answered HTTP {status}")
+        models = []
+        for m in parse_json(raw).get("models", []) or []:
+            if not isinstance(m, dict) or not isinstance(m.get("name"), str):
+                continue
+            details = m.get("details") if isinstance(m.get("details"), dict) else {}
+            models.append({"name": m["name"], "size": m.get("size", 0), "family": details.get("family", ""),
+                           "parameters": details.get("parameter_size", ""),
+                           "quantization": details.get("quantization_level", ""),
+                           "capabilities": self.capabilities(m["name"], details)})
+        return models
+
+    def capabilities(self, name: str, details: dict) -> List[str]:
+        if name in self._caps:
+            return self._caps[name]
+        caps: List[str] = []
+        try:
+            status, data = self._post("/api/show", {"model": name}, 10)
+            if status == 200 and isinstance(data.get("capabilities"), list):
+                caps = [c for c in data["capabilities"] if isinstance(c, str)]
+        except ServiceError:
+            pass
+        if not caps:   # older servers: infer from the architecture family
+            family = (details.get("family") or "").lower()
+            caps = ["embedding"] if "bert" in family or "embed" in name else ["completion"]
+        self._caps[name] = caps
+        return caps
+
+    def chat(self, model: str, messages: List[dict], *, options: Optional[dict] = None,
+             timeout: Optional[float] = None) -> Tuple[str, dict]:
+        body = {"model": model, "messages": messages, "stream": False, "think": False, "keep_alive": "30m",
+                "options": options or {}}
+        status, data = self._post("/api/chat", body, timeout or self.timeout)
+        if status == 400 and "think" in str(data.get("error", "")).lower():
+            body.pop("think")    # models without a thinking mode reject the flag on some Ollama versions
+            status, data = self._post("/api/chat", body, timeout or self.timeout)
+        if status != 200:
+            raise ServiceError(f"Ollama chat failed (HTTP {status}): {str(data.get('error', ''))[:200]}")
+        message = data.get("message") if isinstance(data.get("message"), dict) else {}
+        content = THINK.sub("", str(message.get("content", ""))).strip()
+        stats = {k: data.get(k) for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count",
+                                           "eval_duration") if isinstance(data.get(k), (int, float))}
+        return content, stats
+
+    def embed(self, model: str, inputs: List[str], timeout: float = 60) -> List[List[float]]:
+        status, data = self._post("/api/embed", {"model": model, "input": inputs, "truncate": True}, timeout)
+        if status != 200:
+            raise ServiceError(f"Ollama embedding failed (HTTP {status}): {str(data.get('error', ''))[:200]}")
+        vectors = data.get("embeddings")
+        if not isinstance(vectors, list) or len(vectors) != len(inputs):
+            raise ServiceError("Ollama returned an unexpected embedding response")
+        return vectors
+
+
+# --------------------------------------------------------------------------- vault + links
+
+def find_vault(path: Optional[str]) -> Optional[Path]:
+    """The Vault root (the folder holding vault.json); accepts the drive root or the BLACKBOX folder."""
+    if not path:
+        return None
+    root = Path(path).expanduser()
+    for candidate in (root, root / "BLACKBOX"):
+        index = candidate / "vault.json"
+        try:
+            data = json.loads(index.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("kind") == "blackbox-vault":
+            return candidate.resolve()
+    return None
+
+
+class VaultFiles:
+    """Tracked files of a Vault (vault.json), re-read when it changes."""
+
+    def __init__(self, root: Optional[Path]):
+        self.root = root
+        self._mtime = None
+        self._records: Dict[str, dict] = {}
+        self._index: dict = {}
+        self._lock = threading.Lock()
+
+    def load(self) -> Tuple[dict, Dict[str, dict]]:
+        if not self.root:
+            return {}, {}
+        path = self.root / "vault.json"
+        try:
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            return {}, {}
+        with self._lock:
+            if mtime != self._mtime:
+                try:
+                    index = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    return self._index, self._records
+                records = {}
+                items = index.get("items") if isinstance(index, dict) else None
+                for item_id, item in (items.items() if isinstance(items, dict) else []):
+                    files = item.get("files") if isinstance(item, dict) else None
+                    for rec in files if isinstance(files, list) else []:
+                        if isinstance(rec, dict) and isinstance(rec.get("path"), str):
+                            records[rec["path"]] = dict(rec, item=item_id, kind=str(item.get("kind", "")))
+                if not isinstance(index, dict):
+                    index = {}
+                self._index, self._records, self._mtime = index, records, mtime
+            return self._index, self._records
+
+    def resolve(self, rel: str, prefixes: Tuple[str, ...]) -> Optional[Path]:
+        """A tracked Vault file under one of `prefixes`, or None. Never leaves the Vault."""
+        if not self.root or not rel.startswith(prefixes) or "\\" in rel or "\x00" in rel:
+            return None
+        if any(part in ("", ".", "..") for part in rel.split("/")):
+            return None
+        _, records = self.load()
+        if rel not in records:
+            return None
+        path = self.root.joinpath(*rel.split("/"))
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None
+            path.resolve().relative_to(self.root.resolve())
+        except (OSError, ValueError):
+            return None
+        return path
+
+
+class LinkSigner:
+    """Capability links for /library/…: a browser tab cannot send the app's Bearer token, so each link
+    carries an expiring HMAC over its scope (a whole ZIM book, or one Vault file)."""
+
+    def __init__(self, key: bytes, ttl: int = LINK_TTL):
+        self.key = key
+        self.ttl = ttl
+
+    def _mac(self, scope: str, exp: int) -> str:
+        digest = hmac.new(self.key, f"{scope}\n{exp}".encode("utf-8"), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(digest)[:22].decode("ascii")
+
+    def sign(self, scope: str, now: Optional[float] = None) -> Tuple[int, str]:
+        exp = int((now or time.time()) + self.ttl)
+        return exp, self._mac(scope, exp)
+
+    def check(self, scope: str, exp: int, mac: str, now: Optional[float] = None) -> bool:
+        if exp < (now or time.time()) or exp > (now or time.time()) + max(self.ttl, MAP_LINK_TTL) + 60:
+            return False
+        return hmac.compare_digest(self._mac(scope, exp), mac)
+
+    def book_url(self, book: str, path: str, page: Optional[int] = None) -> str:
+        exp, mac = self.sign("c:" + book)
+        url = f"/library/c/{exp}/{mac}/{urllib.parse.quote(book, safe='')}/{path}"
+        return url + (f"#page={int(page)}" if page else "")
+
+    def file_url(self, rel: str, page: Optional[int] = None, ttl: Optional[int] = None) -> str:
+        exp = int(time.time() + (ttl or self.ttl))
+        mac = self._mac("d:" + rel, exp)
+        url = f"/library/d/{exp}/{mac}/{urllib.parse.quote(rel, safe='/')}"
+        return url + (f"#page={int(page)}" if page else "")
+
+
+def pmtiles_info(path: Path) -> dict:
+    """Header fields and metadata (name, attribution, layers) of a PMTiles v3 archive."""
+    import gzip
+    import struct
+    with open(path, "rb") as f:
+        raw = f.read(127)
+        if len(raw) < 127 or raw[:7] != b"PMTiles" or raw[7] != 3:
+            raise ServiceError(f"{Path(path).name} is not a PMTiles v3 archive")
+        meta_off, meta_len = struct.unpack_from("<2Q", raw, 24)
+        internal, _tile_comp, tile_type, minz, maxz = struct.unpack_from("<5B", raw, 97)
+        w, s_, e, n = (v / 1e7 for v in struct.unpack_from("<4i", raw, 102))
+        clon, clat = (v / 1e7 for v in struct.unpack_from("<2i", raw, 119))
+        meta = {}
+        if 0 < meta_len <= (1 << 20):
+            f.seek(meta_off)
+            blob = f.read(meta_len)
+            try:
+                meta = json.loads(gzip.decompress(blob) if internal == 2 else blob)
+            except (OSError, ValueError, EOFError):
+                meta = {}
+    return {"tile_type": {1: "mvt", 2: "png", 3: "jpeg", 4: "webp"}.get(tile_type, "other"), "minzoom": minz,
+            "maxzoom": maxz, "bounds": [w, s_, e, n], "center": [clon, clat],
+            "name": str(meta.get("name", ""))[:120] if isinstance(meta, dict) else "",
+            "attribution": str(meta.get("attribution", ""))[:300] if isinstance(meta, dict) else "",
+            "layers": [l.get("id") for l in meta.get("vector_layers", []) if isinstance(l, dict)][:40]
+            if isinstance(meta, dict) else []}
+
+
+SANDBOX_CSP = ("sandbox allow-popups allow-popups-to-escape-sandbox allow-downloads; default-src 'self' data: blob:; "
+               "script-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+INLINE_TYPES = ("image/", "audio/", "video/", "font/")
+INLINE_EXACT = {"text/css", "text/plain", "text/vtt", "application/json", "application/ogg"}
+# Scripts never run inside the sandbox anyway; served as text they can never be a same-origin script source.
+AS_TEXT = {"application/javascript", "text/javascript", "application/x-javascript", "application/ecmascript",
+           "text/ecmascript", "application/wasm"}
+FILE_TYPES = {".pdf": "application/pdf", ".txt": "text/plain", ".md": "text/plain", ".png": "image/png",
+              ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif",
+              ".html": "text/html", ".htm": "text/html", ".svg": "image/svg+xml", ".stl": "model/stl",
+              ".3mf": "model/3mf", ".pmtiles": "application/vnd.pmtiles", ".gcode": "text/x-gcode", ".json": "application/json", ".epub": "application/epub+zip"}
+
+
+def content_policy(ctype: str) -> Tuple[str, Dict[str, str]]:
+    """How the proxy may hand a ZIM/Vault response to the browser: (disposition, extra headers)."""
+    base = ctype.split(";")[0].strip().lower()
+    if base in ("text/html", "application/xhtml+xml", "image/svg+xml", "text/xml", "application/xml") or \
+            base.endswith("+xml"):
+        return "sandbox", {"Content-Security-Policy": SANDBOX_CSP}
+    if base == "application/pdf":
+        # No CSP: browsers render PDFs in an isolated viewer (Chrome's PDFium, Firefox's pdf.js) that cannot
+        # reach this origin's storage, and a CSP on the PDF response breaks those viewers.
+        return "inline", {}
+    if base in AS_TEXT:
+        return "text", {"Content-Security-Policy": "default-src 'none'; sandbox"}
+    if base == "application/vnd.pmtiles":
+        return "inline", {}            # binary tile archive read by the map with Range requests
+    if base.startswith(INLINE_TYPES) or base in INLINE_EXACT:
+        return "inline", {"Content-Security-Policy": "default-src 'none'; sandbox"}
+    return "attachment", {"Content-Security-Policy": "default-src 'none'; sandbox"}
+
+
+def clean_content_path(raw: str) -> Optional[str]:
+    """Normalise a percent-encoded ZIM entry path from a proxy URL; None if it could escape the book."""
+    if len(raw) > 2048:
+        return None
+    decoded = urllib.parse.unquote(raw)
+    if "\x00" in decoded or "\\" in decoded or decoded.startswith("/"):
+        return None
+    if any(part in ("..", ".") for part in decoded.split("/")):
+        return None
+    return quote_entry(decoded)
+
+
+def quote_entry(path: str) -> str:
+    """Percent-encode a ZIM entry path the way kiwix-serve accepts it."""
+    return urllib.parse.quote(path, safe="/!$&'()*+,;=:@-._~")
+
+
+# --------------------------------------------------------------------------- answers
+
+SYSTEM_PROMPT = (
+    "You are BLACKBOX, an offline field reference assistant. Answer the question from the numbered sources below. "
+    "Use only facts stated in the sources. End every sentence with the number of the source it came from in square "
+    "brackets, like [2]. Copy quantities, doses, times and temperatures exactly as written. Give a short practical "
+    "answer of at most 6 sentences. Never claim to be emergency services. Only if no source is relevant at all, "
+    "reply exactly: " + NOT_COVERED)
+
+
+def check_answer(answer: str, passages: List[Passage]) -> Tuple[List[dict], dict]:
+    """Split a model answer into sentences and check each citation against the passage it names."""
+    n = len(passages)
+    ptokens = [set(terms(p.text + " " + p.title + " " + p.heading)) for p in passages]
+    pnumbers = [numbers(p.text + " " + p.title) for p in passages]
+    all_numbers = set().union(*pnumbers) if pnumbers else set()
+    sentences, checks = [], {"cited": 0, "uncited": 0, "invalid_refs": 0, "weak": 0, "unsupported_numbers": 0,
+                             "refusal_lines": 0}
+    for raw in split_sentences(answer):
+        if NOT_COVERED.lower().rstrip(".") in raw.lower():
+            checks["refusal_lines"] += 1      # never evidence, with or without a citation
+            continue
+        refs: List[int] = []
+        bad = 0
+        for group in REF.findall(raw):
+            for token in re.split(r"[,;]", group):
+                num = int(token.strip())
+                if 1 <= num <= n:
+                    if num not in refs:
+                        refs.append(num)
+                else:
+                    bad += 1
+        body = squash(REF.sub("", raw))
+        body = re.sub(r"\s+([.,;:!?])", r"\1", body)
+        stripped = re.sub(r"^\s*(?:\d+[.)]|[-*•])\s+", "", body)
+        flags: List[str] = []
+        support = None
+        if bad:
+            checks["invalid_refs"] += bad
+            flags.append("invalid-citation")
+        if refs:
+            checks["cited"] += 1
+            st = set(terms(stripped))
+            cited_tokens = set().union(*(ptokens[r - 1] for r in refs))
+            support = round(len(st & cited_tokens) / len(st), 2) if st else 1.0
+            if support < 0.4:
+                checks["weak"] += 1
+                flags.append("weak-support")
+            cited_numbers = set().union(*(pnumbers[r - 1] for r in refs))
+            missing = sorted(numbers(stripped, source=False) - cited_numbers)
+            if missing:
+                checks["unsupported_numbers"] += 1
+                flags.append("number-not-in-source:" + ",".join(missing[:5]))
+        else:
+            missing = sorted(numbers(stripped, source=False) - all_numbers)
+            if missing:
+                checks["unsupported_numbers"] += 1
+                flags.append("number-not-in-source:" + ",".join(missing[:5]))
+            if len(WORD.findall(stripped)) >= 4:
+                checks["uncited"] += 1
+                flags.append("uncited")
+        if body:
+            sentences.append({"text": body, "refs": refs, "support": support, "flags": flags})
+    return sentences, checks
+
+
+def judge_answer(sentences: List[dict], checks: dict) -> Tuple[str, str]:
+    """cited | partly-cited | refused | rejected (with the reason). Wrong numbers are never shown."""
+    if not sentences:
+        return ("refused", "") if checks.get("refusal_lines") else ("rejected", "it was empty")
+    if checks["unsupported_numbers"]:
+        bad = sorted({f.split(":", 1)[1] for s in sentences for f in s["flags"] if f.startswith("number-not-in")})
+        return "rejected", "it states numbers that are not in its sources (" + "; ".join(bad)[:80] + ")"
+    if not checks["cited"]:
+        return "rejected", "it cites no source"
+    if checks["uncited"] > checks["cited"]:
+        return "rejected", "most of its sentences cite no source"
+    if checks["uncited"] or checks["weak"]:
+        return "partly-cited", ""
+    return "cited", ""
+
+
+def extractive_answer(question: str, passages: List[Passage], limit: int = 3) -> List[dict]:
+    qt = set(terms(question))
+    out = []
+    for i, p in enumerate(passages[:limit], 1):
+        candidates = [s for s in split_sentences(p.text.replace("\n", " ")) if 25 <= len(s) <= 600] or \
+            [p.text[:400].rsplit(" ", 1)[0] + "…"]
+        best = max(candidates, key=lambda s: (len(qt & set(terms(s))), -abs(len(s) - 200)))
+        out.append({"text": squash(best), "refs": [i], "support": 1.0, "flags": ["verbatim"]})
+    return out
+
+
+def model_budget_bytes() -> int:
+    raw = os.environ.get("BLACKBOX_MODEL_MAX_GB", "")
+    try:
+        gb = float(raw) if raw else (3.6 if platform.machine().lower() in ("aarch64", "arm64") else 9.0)
+    except ValueError:
+        gb = 3.6
+    return int(gb * 1e9)
+
+
+class Library:
+    """Everything /api/ask, /api/library/* and /library/… need, built from environment-style settings."""
+
+    def __init__(self, *, vault: Optional[str] = None, kiwix_url: Optional[str] = None,
+                 ollama_url: Optional[str] = None, model: Optional[str] = None, embed_model: Optional[str] = None,
+                 local_search: Optional[Callable[[List[str], int], List[dict]]] = None, max_concurrent: int = 2):
+        self.vault = find_vault(vault)
+        self.vault_hint = vault or ""
+        self.files = VaultFiles(self.vault)
+        self.kiwix = KiwixClient(kiwix_url or DEFAULT_KIWIX_URL)
+        self.ollama = OllamaClient(ollama_url or DEFAULT_OLLAMA_URL)
+        self.docs = DocIndex(self.vault / DOC_INDEX_REL if self.vault else None)
+        self.preferred_model = model or ""
+        self.preferred_embed = embed_model or ""
+        self.local_search = local_search
+        self.slots = threading.BoundedSemaphore(max_concurrent)
+        self.model_budget = model_budget_bytes()
+        self.answer_timeout = float(os.environ.get("BLACKBOX_ANSWER_TIMEOUT") or 180)
+        self._status: Optional[dict] = None
+        self._status_at = 0.0
+        self._status_lock = threading.Lock()
+
+    # ---- model choice
+    def pick_models(self, models: List[dict]) -> Tuple[Optional[str], Optional[str]]:
+        """The configured model if installed; otherwise the best model that fits the memory budget
+        (BLACKBOX_MODEL_MAX_GB; 3.6 GB on ARM boards such as the Orin Nano 8 GB, 9 GB elsewhere)."""
+        names = {m["name"]: m for m in models}
+
+        def full(name):
+            return name if ":" in name else name + ":latest"
+
+        def fits(name):
+            return int(names[name].get("size") or 0) <= self.model_budget
+        chat = embed = None
+        if self.preferred_model and full(self.preferred_model) in names:
+            chat = full(self.preferred_model)               # an explicit choice is the operator's call
+        if not chat:
+            chat = next((m for m in CHAT_PREFERENCE if m in names and fits(m)), None)
+        if not chat:
+            chat = next((m["name"] for m in sorted(models, key=lambda m: -int(m.get("size") or 0))
+                         if "completion" in m["capabilities"] and "embedding" not in m["capabilities"]
+                         and fits(m["name"])), None)
+        if self.preferred_embed and full(self.preferred_embed) in names:
+            embed = full(self.preferred_embed)
+        if not embed:
+            embed = next((m for m in EMBED_PREFERENCE if m in names), None)
+        if not embed:
+            embed = next((m["name"] for m in models if "embedding" in m["capabilities"]), None)
+        return chat, embed
+
+    # ---- status
+    def status(self, max_age: float = 20.0) -> dict:
+        with self._status_lock:
+            if self._status and time.monotonic() - self._status_at < max_age:
+                return self._status
+        out: dict = {"vault": {"configured": bool(self.vault_hint), "present": bool(self.vault),
+                               "path": str(self.vault or self.vault_hint)}}
+        if self.vault:
+            index, records = self.files.load()
+            out["vault"].update({"label": index.get("label", ""), "vault_id": index.get("vault_id", ""),
+                                 "files": len(records)})
+        try:
+            books = self.kiwix.books(max_age=max_age)
+            out["kiwix"] = {"reachable": True, "url": self.kiwix.base, "books": [
+                {k: b[k] for k in ("title", "book", "articles", "language", "category", "fulltext")} for b in books]}
+        except Exception as err:  # a broken component is reported, never fatal
+            out["kiwix"] = {"reachable": False, "url": self.kiwix.base, "books": [], "error": str(err)}
+        try:
+            out["documents"] = {"present": True, **self.docs.stats()}
+        except Exception as err:  # a broken component is reported, never fatal
+            out["documents"] = {"present": False, "error": str(err)}
+        try:
+            models = self.ollama.models()
+            chat, embed = self.pick_models(models)
+            out["ollama"] = {"reachable": True, "url": self.ollama.base, "chat_model": chat, "embed_model": embed,
+                             "models": [{k: m[k] for k in ("name", "size", "parameters", "quantization", "capabilities")}
+                                        for m in models]}
+        except Exception as err:  # a broken component is reported, never fatal
+            out["ollama"] = {"reachable": False, "url": self.ollama.base, "chat_model": None, "embed_model": None,
+                             "models": [], "error": str(err)}
+        out["checked_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        with self._status_lock:
+            self._status, self._status_at = out, time.monotonic()
+        return out
+
+    def summary(self) -> dict:
+        s = self.status(max_age=30.0)
+        return {"vault": s["vault"]["present"], "zims": len(s["kiwix"]["books"]), "kiwix": s["kiwix"]["reachable"],
+                "documents": s["documents"].get("documents", 0) if s["documents"]["present"] else 0,
+                "chat_model": s["ollama"]["chat_model"], "embed_model": s["ollama"]["embed_model"]}
+
+    # ---- retrieval
+    def _article_passages(self, hit: dict, qterms: set) -> List[Passage]:
+        title, blocks = self.kiwix.article(hit["book"], hit["path"])
+        text_by_heading: Dict[str, List[str]] = {}
+        order: List[str] = []
+        for heading, text in blocks:
+            if heading not in text_by_heading:
+                order.append(heading)
+                text_by_heading[heading] = []
+            text_by_heading[heading].append(text)
+        out = []
+        for heading in order:
+            for chunk in split_passages("\n\n".join(text_by_heading[heading])):
+                if qterms & set(terms(chunk)):
+                    out.append(Passage("article", hit["title"] or title, hit["book_title"] or hit["book"], chunk,
+                                       {"kind": "zim", "book": hit["book"], "path": hit["path"]}, heading=heading))
+        if not out and hit.get("snippet"):
+            out.append(Passage("article", hit["title"], hit["book_title"] or hit["book"], hit["snippet"],
+                               {"kind": "zim", "book": hit["book"], "path": hit["path"]}))
+        lead = order[0] if order else None
+        for p in out:
+            if p.heading == lead:
+                p.boost = 1.25      # an article's lead section summarises it
+        bm25_rank(list(qterms), out)
+        return sorted(out, key=lambda p: -p.score)[:6]
+
+    def retrieve(self, question: str, k: int = 6, *, max_articles: int = 4) -> Tuple[List[Passage], dict]:
+        started = time.monotonic()
+        words = content_words(question)
+        qterms = set(terms(" ".join(words)))
+        diag: dict = {"local": 0, "documents": 0, "articles": 0, "kiwix_hits": 0, "errors": [], "embedding": None}
+        if not words:
+            return [], dict(diag, ms=0)
+        candidates: List[Passage] = []
+        if self.local_search:
+            try:
+                for row in self.local_search(words, 8):
+                    for chunk in split_passages(row["body"]):
+                        candidates.append(Passage("local", row["title"], "Local notes", chunk,
+                                                  {"kind": "local", "slug": row["slug"]}))
+                        diag["local"] += 1
+            except (sqlite3.Error, ValueError) as err:
+                diag["errors"].append(f"local notes: {err}")
+        if self.docs.present():
+            try:
+                found = self.docs.search(words, 30)
+                diag["documents"] = len(found)
+                candidates.extend(found)
+            except ServiceError as err:
+                diag["errors"].append(str(err))
+        try:
+            hits = self.kiwix.search(words, limit=10)
+            diag["kiwix_hits"] = len(hits)
+            hits.sort(key=lambda h: -h["rank"])
+            top, seen = [], set()
+            for h in hits:
+                key = (h["book"], h["path"])
+                if key not in seen:
+                    seen.add(key)
+                    top.append(h)
+                if len(top) >= max_articles:
+                    break
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futures = [pool.submit(self._article_passages, h, qterms) for h in top]
+                for fut in futures:
+                    try:
+                        found = fut.result()
+                    except ServiceError as err:
+                        diag["errors"].append(str(err))
+                        continue
+                    diag["articles"] += 1
+                    candidates.extend(found)
+        except ServiceError as err:
+            diag["errors"].append(str(err))
+        bm25_rank(list(qterms), candidates)
+        candidates = [p for p in candidates if p.score > 0]
+        candidates.sort(key=lambda p: -p.score)
+        pool = candidates[:24]
+        embed = None
+        if pool:
+            try:
+                embed = self.pick_models(self.ollama.models())[1]
+            except ServiceError:
+                embed = None
+        if embed and pool:
+            try:
+                vectors = self.ollama.embed(embed, [question] + [f"{p.title}. {p.text[:1500]}" for p in pool])
+                top_score = max(p.score for p in pool) or 1.0
+                for p, vec in zip(pool, vectors[1:]):
+                    p.score = 0.6 * (p.score / top_score) + 0.4 * max(0.0, cosine(vectors[0], vec))
+                pool.sort(key=lambda p: -p.score)
+                diag["embedding"] = embed
+            except ServiceError as err:
+                diag["errors"].append(str(err))
+        chosen, per_doc = [], Counter()
+        for p in pool:
+            if per_doc[p.doc_key] >= 2:
+                continue
+            per_doc[p.doc_key] += 1
+            chosen.append(p)
+            if len(chosen) >= k:
+                break
+        diag["ms"] = int((time.monotonic() - started) * 1000)
+        return chosen, diag
+
+    # ---- answering
+    def ask(self, question: str, *, use_model: bool = True, k: int = 6,
+            link: Optional[Callable[[dict], Optional[str]]] = None) -> dict:
+        if not self.slots.acquire(timeout=2):
+            raise Busy("BLACKBOX is already answering two questions; try again shortly")
+        try:
+            return self._ask(question, use_model, k, link)
+        finally:
+            self.slots.release()
+
+    def _ask(self, question: str, use_model: bool, k: int, link) -> dict:
+        passages, diag = self.retrieve(question, k)
+        sources = []
+        for i, p in enumerate(passages, 1):
+            url = None
+            if link:
+                try:
+                    url = link(p.ref)
+                except (ServiceError, ValueError):
+                    url = None
+            sources.append({"n": i, "kind": p.kind, "title": p.title, "source": p.source, "heading": p.heading,
+                            "page": p.page, "text": p.text, "ref": p.ref, "url": url, "score": round(p.score, 3)})
+        result = {"question": question, "sources": sources, "retrieval": diag, "notes": [], "model": None,
+                  "warning": "Check every point against the cited source before acting on it. "
+                             "This is not medical advice or an emergency service."}
+        if not passages:
+            result.update(mode="none", answer=NOT_COVERED, sentences=[],
+                          checks={"cited": 0, "uncited": 0, "invalid_refs": 0, "weak": 0, "unsupported_numbers": 0})
+            result["notes"].append("No passage in the local library matches this question.")
+            return result
+        if use_model:
+            try:
+                chat = self.pick_models(self.ollama.models())[0]
+            except ServiceError as err:
+                chat = None
+                result["notes"].append(f"Local model unavailable: {err}")
+            else:
+                if not chat:
+                    result["notes"].append("No local chat model is installed in Ollama.")
+            if chat:
+                started = time.monotonic()
+                context = "\n\n".join(f"[{i}] {p.label()}\n{p.text}" for i, p in enumerate(passages, 1))
+                try:
+                    content, stats = self.ollama.chat(chat, [
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user", "content": f"Sources:\n{context}\n\nQuestion: {question}"}],
+                        options={"temperature": 0.2, "num_ctx": 8192, "num_predict": 512},
+                        timeout=self.answer_timeout)
+                except ServiceError as err:
+                    content, stats = "", {}
+                    result["notes"].append(f"Local model failed: {err}")
+                result["generation"] = dict(stats, ms=int((time.monotonic() - started) * 1000))
+                content = content[:MAX_ANSWER_CHARS]
+                if not content:
+                    if not any("failed" in n for n in result["notes"]):
+                        result["notes"].append(f"The local model ({chat}) returned an empty answer.")
+                else:
+                    sentences, checks = check_answer(content, passages)
+                    verdict, reason = judge_answer(sentences, checks)
+                    if verdict == "refused":
+                        result["notes"].append(f"The local model ({chat}) judged that these sources do not answer "
+                                               "the question. The closest passages are quoted instead.")
+                    elif verdict == "rejected":
+                        result["notes"].append(f"The answer from {chat} is not shown: {reason}. The closest "
+                                               "passages are quoted instead.")
+                    else:
+                        result.update(mode="model", model=chat, sentences=sentences, checks=checks,
+                                      fully_cited=verdict == "cited",
+                                      answer=" ".join(s["text"] + "".join(f" [{r}]" for r in s["refs"])
+                                                      for s in sentences))
+                        if checks["invalid_refs"]:
+                            result["notes"].append(f"{checks['invalid_refs']} citation(s) to sources that do not "
+                                                   "exist were removed.")
+                        if verdict == "partly-cited":
+                            result["notes"].append("Some sentences have no source or only a weak match; they are "
+                                                   "marked. Check them before relying on them.")
+                        return result
+        sentences = extractive_answer(question, passages)
+        result.update(mode="extractive", sentences=sentences,
+                      answer=" ".join(f"{s['text']} [{s['refs'][0]}]" for s in sentences),
+                      checks={"cited": len(sentences), "uncited": 0, "invalid_refs": 0, "weak": 0,
+                              "unsupported_numbers": 0})
+        if not use_model:
+            result["notes"].append("Extractive answer: the best matching sentences, quoted from the sources.")
+        return result

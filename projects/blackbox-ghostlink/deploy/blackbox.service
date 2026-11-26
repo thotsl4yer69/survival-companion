@@ -1,6 +1,7 @@
 [Unit]
 Description=BLACKBOX + GHOSTLINK offline survival operations gateway
-After=network.target
+After=network.target blackbox-library.service
+Wants=blackbox-library.service
 
 [Service]
 Type=simple
