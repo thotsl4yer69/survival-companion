@@ -1,4 +1,15 @@
-# BLACKBOX + GHOSTLINK v0.5.0 — unreleased (branch `forge-v0.5`)
+# BLACKBOX + GHOSTLINK v0.5.1 — unreleased (branch `forge-v0.5`)
+
+**Dashboard and answers (0.5.1)**
+- **Answers no longer make you wait for the model.** Ask quotes the best matching sentences within seconds, then the chosen local model writes its answer in the background from the same numbered sources and replaces the quote. A progress strip shows the phase (loading, reasoning, writing), elapsed time, tokens and how long the last answer took, with Cancel. Cancelling closes the connection to Ollama, so generation stops instead of holding the GPU for minutes. New: `POST/GET/DELETE /api/ask/jobs` (README).
+- **Model choice** replaces the "use the local model" checkbox: quoted passages only, or quotes then any installed answer model (remembered in the browser). `/api/ask` also takes `model`; unknown or embedding-only models are refused.
+- **Cleaner results.** Passages below 45 % of the best match (20 % with keywords only) are dropped; lower-ranked passages are only quoted when they share two of the question's words. Cited sources come first, the rest fold into "N more passages searched, not cited". Passages and local notes render their Markdown (headings, lists, bold, links) instead of showing raw `**` and `#`; notes open in a reader over the page instead of replacing the answer. The quoted and model answers share one search (5-minute cache), so source numbers stay the same.
+- **Command deck.** The slogan banner is replaced by *Needs attention* (expired or expiring supplies, supplies below minimum, messages to review, services down, each with a button to the page) and an Ask box. Metrics are compact; recent notes and waypoints follow. On a phone the attention list comes first.
+- **ARMORY builds from the app.** When the Vault has no built parts, a *Build parts now* button renders every part with OpenSCAD (and slices G-code when OrcaSlicer is installed) into the Vault in the background, with progress. If it can't, it says why in plain words: OpenSCAD missing, Vault read-only, or Forge busy. New: `GET/POST /api/armory/build`.
+- **Ollama cloud models are never used.** Recent Ollama lists cloud models (`…:cloud`, `…-cloud`) beside local ones; a question sent to one would leave the machine. They are left out of the model list, the default choice and `/api/assistant`.
+- **Empty map page** lists the catalogue maps (size and item id) and the exact `forge fetch` command for this Vault.
+- Small fixes: the WAITING TO SEND caption ran two lines together ("reviewReleased"); the phone tab strip now fades at the edge and scrolls the chosen tab into view; page titles no longer include the menu glyph; the supply quantity box and power results used inline styles that the page's own security policy blocked (unstyled since 0.3.1).
+
 
 **New**
 - **FORGE** (S1): builds a verified, resumable Vault on the Windows desktop; see `forge/README.md`.

@@ -32,7 +32,7 @@ if str(ROOT) not in sys.path:
 import library  # noqa: E402  (FIELD-KNOWLEDGE: Vault retrieval, cited answers, signed source links)
 from armory import build as armory  # noqa: E402  (ARMORY: parametric survival prints)
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 VENDOR = ROOT / "vendor"
 VENDOR_TYPES = {".mjs": "application/javascript", ".js": "application/javascript", ".css": "text/css",
                 ".pbf": "application/x-protobuf", ".png": "image/png", ".json": "application/json"}
@@ -466,6 +466,9 @@ class Blackbox:
         key = hashlib.sha256(b"blackbox-library-links-v1\0" + self.token.encode("utf-8")).digest() if self.token else os.urandom(32)
         self.links = library.LinkSigner(key)
         self.armory_slot = threading.BoundedSemaphore(1)
+        self.answers = library.AskJobs(self.library)
+        self._armory_build = {"state": "idle"}
+        self._armory_build_lock = threading.Lock()
 
     def link_for(self, ref):
         """A signed /library/... URL for a passage reference (None for local notes, which open in the app)."""
@@ -482,9 +485,13 @@ class Blackbox:
             return self.links.file_url(ref["path"], ref.get("page"))
         return None
 
-    def ask(self, question, use_model=True):
+    def ask(self, question, use_model=True, model=None):
         question = bad_text(question, "Question", 500)
-        return self.library.ask(question, use_model=use_model, link=self.link_for)
+        return self.library.ask(question, use_model=use_model, link=self.link_for, model=model)
+
+    def start_answer(self, question, model=None):
+        question = bad_text(question, "Question", 500)
+        return self.answers.start(question, model=model, link=self.link_for)
 
     def library_search(self, question):
         question = bad_text(question, "Search", 500)
@@ -539,7 +546,75 @@ class Blackbox:
                 "printers": manifest.get("printers") or {k: {"title": v["title"], "bed_mm": v["bed_mm"]}
                                                          for k, v in armory.load_printers().items()},
                 "tools": {"openscad": bool(armory.find_openscad()), "orcaslicer": bool(armory.find_orca())},
+                "build": self.armory_build_state(), "build_blocker": self.armory_build_blocker(),
                 "parts": sorted(parts, key=lambda p: (p["category"], p["title"])), "user_files": user}
+
+    def armory_build_blocker(self):
+        """Why the part library cannot be built from the app right now, in plain words (None if it can)."""
+        vault = self.library.vault
+        if not vault:
+            return "No Vault is connected, so there is nowhere to store the built parts."
+        if not armory.find_openscad():
+            return ("OpenSCAD is not installed on this computer. Install it from openscad.org (or set OPENSCAD "
+                    "to its path) and restart BLACKBOX, or build the parts on the Forge PC.")
+        meta = vault / ".forge"
+        if not os.access(vault, os.W_OK) or (meta.exists() and not os.access(meta, os.W_OK)):
+            return ("This Vault is read-only here (the recommended field setup). Build the parts on the Forge "
+                    "PC, where the Vault is writable.")
+        return None
+
+    def armory_build_state(self):
+        with self._armory_build_lock:
+            state = dict(self._armory_build)
+        state["log"] = list(state.get("log", []))[-8:]
+        if state.get("started"):
+            state["elapsed_s"] = round((state.get("ended") or time.monotonic()) - state["started"], 1)
+        state.pop("started", None)
+        state.pop("ended", None)
+        return state
+
+    def armory_build_start(self):
+        blocker = self.armory_build_blocker()
+        if blocker:
+            raise armory.ToolMissing(blocker) if "OpenSCAD" in blocker else ValueError(blocker)
+        with self._armory_build_lock:
+            if self._armory_build.get("state") == "running":
+                raise library.Busy("The part library is already being built")
+            self._armory_build = {"state": "running", "done": 0, "total": len(armory.load_parts()), "part": "",
+                                  "title": "", "slicing": bool(armory.find_orca()), "log": [], "error": None,
+                                  "started": time.monotonic(), "ended": None}
+        threading.Thread(target=self._armory_build_run, name="blackbox-armory-build", daemon=True).start()
+        return self.armory_build_state()
+
+    def _armory_build_run(self):
+        state = self._armory_build
+
+        def log(line):
+            with self._armory_build_lock:
+                state["log"] = (state["log"] + [str(line)[:300]])[-40:]
+
+        def progress(update):
+            with self._armory_build_lock:
+                state.update({k: update[k] for k in ("done", "total", "part", "title", "slicing") if k in update})
+
+        try:
+            armory.publish(self.library.vault, slice_parts=True, log=log, progress=progress)
+            outcome = {"state": "done"}
+            self.store.event("armory", f"Part library built from the app: {state.get('total')} part(s)")
+        except armory.ArmoryError as err:
+            outcome = {"state": "error", "error": str(err)[:300]}
+        except Exception as err:  # forge.LockedError / ReadOnlyVaultError and anything unexpected
+            name = type(err).__name__
+            if name == "LockedError":
+                message = "Forge is updating this Vault right now. Try again when it has finished."
+            elif name == "ReadOnlyVaultError":
+                message = "This Vault is read-only here. Build the parts on the Forge PC."
+            else:
+                message = f"Build failed: {str(err)[:250] or name}"
+                print("BLACKBOX armory build error:", repr(err)[:300], file=sys.stderr, flush=True)
+            outcome = {"state": "error", "error": message}
+        with self._armory_build_lock:
+            state.update(outcome, ended=time.monotonic())
 
     def armory_render(self, data):
         """Build a customised part on this machine. Returns (bytes, filename, content type)."""
@@ -599,7 +674,8 @@ class Blackbox:
                              area=max(e - w, 0) * max(n - s, 0),
                              url=self.links.file_url(rel, ttl=library.MAP_LINK_TTL)))
         maps.sort(key=lambda m: (-m.get("maxzoom", 0), m.get("area", 0)))
-        return {"maps": maps, "glyphs": "/vendor/fonts/{fontstack}/{range}.pbf", "sprite": "/vendor/sprites/v4/dark"}
+        return {"maps": maps, "glyphs": "/vendor/fonts/{fontstack}/{range}.pbf", "sprite": "/vendor/sprites/v4/dark",
+                "available": [] if any("error" not in m for m in maps) else catalogue_maps()}
 
     def library_status(self):
         status = self.library.status()
@@ -705,6 +781,8 @@ class Blackbox:
                     "answer":"Search results from locally indexed reference files. No AI inference performed."}
         if not self.model:
             raise ValueError("Local Ollama model not configured; search works without it")
+        if library.is_cloud_model({"name": self.model}):
+            raise ValueError("BLACKBOX_OLLAMA_MODEL names an Ollama cloud model; only local models are used")
         num_predict = library.env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
         num_ctx = library.env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
         timeout = library.env_int("BLACKBOX_OLLAMA_TIMEOUT", 600, 10, 7200)
@@ -989,6 +1067,11 @@ def handler_factory():
                 if path=="/api/homeassistant":return self._send(200,app.read_homeassistant())
                 if path=="/api/library/status":return self._send(200,app.library_status())
                 if path=="/api/armory":return self._send(200,app.armory_catalog())
+                if path=="/api/armory/build":return self._send(200,app.armory_build_state())
+                job=re.fullmatch(r"/api/ask/jobs/([A-Za-z0-9_-]{8,24})",path)
+                if job:
+                    view=app.answers.get(job.group(1))
+                    return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
                 if path=="/api/maps":return self._send(200,app.maps_catalog())
                 if path=="/api/library/search":
                     q=urllib.parse.parse_qs(p.query).get("q",[""])[0]
@@ -1080,10 +1163,25 @@ def handler_factory():
                         return self._send(400,{"error":str(error)[:300]})
                     db.event("armory","Custom part built: "+filename)
                     return self._send(200,body,ctype,filename)
+                if path=="/api/ask/jobs":
+                    model=x.get("model")
+                    if model is not None and type(model) is not str:raise ValueError("model must be a model name")
+                    return self._send(202,app.start_answer(x.get("question"),model or None))
+                if path=="/api/armory/build":
+                    try:
+                        return self._send(202,app.armory_build_start())
+                    except armory.ToolMissing as error:
+                        return self._send(503,{"error":str(error)})
+                    except library.Busy as error:
+                        return self._send(409,{"error":str(error)})
+                    except ValueError as error:
+                        return self._send(409,{"error":str(error)})
                 if path=="/api/ask":
                     use_model=x.get("use_model",True)
                     if type(use_model) is not bool:raise ValueError("use_model must be boolean")
-                    return self._send(200,app.ask(x.get("question"),use_model))
+                    model=x.get("model")
+                    if model is not None and type(model) is not str:raise ValueError("model must be a model name")
+                    return self._send(200,app.ask(x.get("question"),use_model,model or None))
                 return self._send(404,{"error":"Not found"})
             except library.Busy as error:
                 return self._send(503,{"error":str(error)})
@@ -1127,6 +1225,10 @@ def handler_factory():
 
         def do_DELETE(self):
             if not self._require():return
+            job=re.fullmatch(r"/api/ask/jobs/([A-Za-z0-9_-]{8,24})",urllib.parse.urlsplit(self.path).path)
+            if job:
+                view=self.server.app.answers.cancel(job.group(1))
+                return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
             m=re.fullmatch(r"/api/(supplies|notes|messages|waypoints)/(\d+)",urllib.parse.urlsplit(self.path).path)
             if not m:return self._send(404,{"error":"Not found"})
             table, ident=m.groups()
@@ -1137,6 +1239,24 @@ def handler_factory():
             # Omit raw URLs and bearer token to reduce sensitive log leakage.
             if os.environ.get("BLACKBOX_DEBUG")=="1": super().log_message(fmt,*args)
     return Handler
+
+
+def catalogue_maps():
+    """Offline maps the Forge catalogue can put in a Vault (for the empty map page), smallest first."""
+    try:
+        catalog = json.loads((ROOT / "forge" / "catalog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items, profiles = catalog.get("items") or {}, catalog.get("profiles") or {}
+    out = []
+    for item_id, item in items.items():
+        if not isinstance(item, dict) or item.get("kind") != "pmtiles":
+            continue
+        profile = next((name for name, prof in profiles.items() if item_id in (prof.get("items") or [])), "")
+        if profile:
+            out.append({"id": item_id, "title": str(item.get("title", item_id)), "approx_gb": item.get("approx_gb"),
+                        "profile": profile})
+    return sorted(out, key=lambda m: float(m.get("approx_gb") or 0))
 
 
 class Server(ThreadingHTTPServer):

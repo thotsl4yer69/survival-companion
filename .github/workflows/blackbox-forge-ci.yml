@@ -65,6 +65,7 @@ jobs:
         run: |
           python tests/browser_smoke.py
           python tests/browser_ask.py
+          python tests/browser_ux.py
           python tests/browser_armory.py
           python tests/browser_map.py
   forge-tests:

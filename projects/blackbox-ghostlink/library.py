@@ -36,7 +36,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
-from collections import Counter
+from collections import Counter, OrderedDict
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -106,6 +106,45 @@ class ServiceError(Exception):
 
 class Busy(Exception):
     """Too many questions are already being answered."""
+
+
+class Cancelled(Exception):
+    """The person cancelled the answer; the model request was closed so Ollama stops generating."""
+
+
+class CancelToken:
+    """Set from another thread to stop an answer. Hooks run on cancel (they close the model's socket, which
+    unblocks a read that is waiting for the model to load or to read the prompt, and makes Ollama stop)."""
+
+    def __init__(self):
+        self._event = threading.Event()
+        self._hooks: List[Callable[[], None]] = []
+        self._lock = threading.Lock()
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._event.set()
+            hooks, self._hooks = self._hooks, []
+        for hook in hooks:
+            with contextlib.suppress(Exception):
+                hook()
+
+    @property
+    def cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def hook(self, fn: Callable[[], None]) -> Callable[[], None]:
+        """Run fn on cancel (now, if already cancelled). Returns a function that removes the hook."""
+        with self._lock:
+            if not self._event.is_set():
+                self._hooks.append(fn)
+                return lambda: self._unhook(fn)
+        fn()
+        return lambda: None
+
+    def _unhook(self, fn) -> None:
+        with self._lock, contextlib.suppress(ValueError):
+            self._hooks.remove(fn)
 
 
 # --------------------------------------------------------------------------- local HTTP
@@ -753,6 +792,13 @@ class DocIndex:
         return out
 
 
+def is_cloud_model(entry: dict) -> bool:
+    """Ollama lists cloud models (e.g. `kimi-k2.5:cloud`, `gpt-oss:120b-cloud`) beside local ones; they run on
+    ollama.com. BLACKBOX never offers them: nothing may leave the machine."""
+    tag = str(entry.get("name", "")).rsplit(":", 1)[-1].lower()
+    return bool(entry.get("remote_host") or entry.get("remote_model")) or tag == "cloud" or tag.endswith("-cloud")
+
+
 class OllamaClient:
     def __init__(self, base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 240.0):
         self.base = check_local_url(base_url, "Ollama address")
@@ -778,6 +824,8 @@ class OllamaClient:
         for m in parse_json(raw).get("models", []) or []:
             if not isinstance(m, dict) or not isinstance(m.get("name"), str):
                 continue
+            if is_cloud_model(m):    # runs on ollama.com: a question sent to it would leave this machine
+                continue
             details = m.get("details") if isinstance(m.get("details"), dict) else {}
             models.append({"name": m["name"], "size": m.get("size", 0), "family": details.get("family", ""),
                            "parameters": details.get("parameter_size", ""),
@@ -802,7 +850,8 @@ class OllamaClient:
         return caps
 
     def chat(self, model: str, messages: List[dict], *, options: Optional[dict] = None,
-             timeout: Optional[float] = None, think=None) -> Tuple[str, dict]:
+             timeout: Optional[float] = None, think=None, progress: Optional[Callable[[dict], None]] = None,
+             cancel: Optional[CancelToken] = None) -> Tuple[str, dict]:
         """Answer text with the model's reasoning removed, and generation stats (incl. done_reason).
 
         think=None leaves reasoning to the model: Ollama then returns it apart from the answer, in
@@ -810,14 +859,17 @@ class OllamaClient:
         Vault's qwen3:4b) ignore it and reason inside the answer text, which then fails every citation
         check, so it is opt-in (BLACKBOX_OLLAMA_THINK=false).
         """
-        body = {"model": model, "messages": messages, "stream": False, "keep_alive": "30m",
+        streamed = progress is not None or cancel is not None
+        body = {"model": model, "messages": messages, "stream": streamed, "keep_alive": "30m",
                 "options": options or {}}
         if think is not None:
             body["think"] = think
-        status, data = self._post("/api/chat", body, timeout or self.timeout)
+        send = (lambda b: self._chat_stream(b, timeout or self.timeout, progress, cancel)) if streamed else \
+            (lambda b: self._post("/api/chat", b, timeout or self.timeout))
+        status, data = send(body)
         if status == 400 and "think" in body and "think" in str(data.get("error", "")).lower():
             body.pop("think")    # models without a thinking mode reject the flag on some Ollama versions
-            status, data = self._post("/api/chat", body, timeout or self.timeout)
+            status, data = send(body)
         if status != 200:
             raise ServiceError(f"Ollama chat failed (HTTP {status}): {str(data.get('error', ''))[:200]}")
         message = data.get("message") if isinstance(data.get("message"), dict) else {}
@@ -827,6 +879,101 @@ class OllamaClient:
         stats["done_reason"] = str(data.get("done_reason") or "")
         stats["thinking_chars"] = len(str(message.get("thinking") or ""))
         return content, stats
+
+    def _chat_stream(self, body: dict, timeout: float, progress: Optional[Callable[[dict], None]],
+                     cancel: Optional[CancelToken]) -> Tuple[int, dict]:
+        """POST /api/chat with stream=true: report progress per chunk, stop when cancelled or past the deadline.
+        Returns (status, data) in the shape of the non-streamed reply."""
+        parts = urllib.parse.urlsplit(self.base)
+        closed = loopback_closed(self.base)
+        if closed:
+            raise ServiceError(f"{parts.netloc} unreachable: nothing is listening ({closed})")
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
+        aborted = threading.Event()
+        held: List[socket.socket] = []      # http.client drops conn.sock for close-delimited replies; keep our own
+
+        def abort():
+            aborted.set()
+            for sock in held:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+            with contextlib.suppress(Exception):
+                conn.close()
+
+        unhook = cancel.hook(abort) if cancel is not None else (lambda: None)
+        deadline = time.monotonic() + timeout
+        timer = threading.Timer(timeout, abort)
+        timer.daemon = True
+        timer.start()
+        content: List[str] = []
+        thinking: List[str] = []
+        final: dict = {}
+        chunks = 0
+        try:
+            try:
+                conn.connect()
+                held.append(conn.sock)
+                if aborted.is_set():
+                    raise OSError("cancelled")
+                conn.request("POST", (parts.path.rstrip("/") or "") + "/api/chat", json.dumps(body).encode("utf-8"),
+                             {"Content-Type": "application/json"})
+                resp = conn.getresponse()
+                if resp.status != 200:
+                    raw = resp.read(65536)
+                    try:
+                        return resp.status, parse_json(raw)
+                    except ServiceError:
+                        return resp.status, {"error": raw[:200].decode("utf-8", "replace")}
+                while True:
+                    line = resp.readline(1 << 20)
+                    if not line:
+                        break
+                    if not line.strip():
+                        continue
+                    try:
+                        chunk = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        raise ServiceError("malformed streamed reply from Ollama") from None
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get("error"):
+                        raise ServiceError(f"Ollama chat failed: {str(chunk['error'])[:200]}")
+                    message = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
+                    if message.get("content"):
+                        content.append(str(message["content"]))
+                    if message.get("thinking"):
+                        thinking.append(str(message["thinking"]))
+                    chunks += 1
+                    if progress is not None:
+                        progress({"phase": "writing" if content else "thinking", "tokens": chunks})
+                    if chunk.get("done"):
+                        final = chunk
+                        break
+            except NETWORK_ERRORS as err:
+                if cancel is not None and cancel.cancelled:
+                    raise Cancelled("cancelled") from None
+                if aborted.is_set() or time.monotonic() >= deadline:
+                    raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
+                                       "BLACKBOX_OLLAMA_TIMEOUT or use a smaller model") from None
+                raise ServiceError(f"{parts.netloc} unreachable: {getattr(err, 'reason', err)}") from None
+        finally:
+            timer.cancel()
+            unhook()
+            with contextlib.suppress(Exception):
+                conn.close()
+        if cancel is not None and cancel.cancelled:
+            raise Cancelled("cancelled")
+        if not final:
+            if aborted.is_set():
+                raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
+                                   "BLACKBOX_OLLAMA_TIMEOUT or use a smaller model")
+            raise ServiceError("Ollama closed the answer stream before it finished")
+        data = {k: final[k] for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count",
+                                      "eval_duration", "done_reason") if k in final}
+        data["message"] = {"role": "assistant", "content": "".join(content), "thinking": "".join(thinking)}
+        return 200, data
 
     def embed(self, model: str, inputs: List[str], timeout: float = 60) -> List[List[float]]:
         status, data = self._post("/api/embed", {"model": model, "input": inputs, "truncate": True}, timeout)
@@ -1110,8 +1257,21 @@ def extractive_answer(question: str, passages: List[Passage], limit: int = 3) ->
         candidates = [s for s in split_sentences(p.text.replace("\n", " ")) if 25 <= len(s) <= 600] or \
             [p.text[:400].rsplit(" ", 1)[0] + "…"]
         best = max(candidates, key=lambda s: (len(qt & set(terms(s))), -abs(len(s) - 200)))
+        # Beyond the top passage, quote only sentences that share at least two of the question's words (one
+        # for one-word questions): a lower-ranked passage's best sentence is otherwise often off-topic.
+        if out and len(qt & set(terms(best))) < min(2, len(qt)):
+            continue
         out.append({"text": squash(best), "refs": [i], "support": 1.0, "flags": ["verbatim"]})
     return out
+
+
+# A passage must score at least this share of the best passage to be shown or given to the model. Without it
+# the six slots were filled with barely related local notes, which cluttered the answer and lengthened the
+# model's prompt (slow on a CPU). Scores are bm25 x coverage, re-ranked 60/40 with embeddings when available.
+RELEVANCE_FLOOR = 0.45
+RELEVANCE_FLOOR_KEYWORDS = 0.2
+RETRIEVAL_TTL = 300.0      # the quoted answer and the model answer that follows it share one retrieval
+RETRIEVAL_CACHE_SIZE = 32
 
 
 def model_budget_bytes() -> int:
@@ -1146,6 +1306,8 @@ class Library:
         self._status: Optional[dict] = None
         self._status_at = 0.0
         self._status_lock = threading.Lock()
+        self._retrievals: "OrderedDict[str, Tuple[float, List[Passage], dict]]" = OrderedDict()
+        self._retrievals_lock = threading.Lock()
 
     # ---- model choice
     def pick_models(self, models: List[dict]) -> Tuple[Optional[str], Optional[str]]:
@@ -1314,6 +1476,11 @@ class Library:
                 diag["embedding"] = embed
             except ServiceError as err:
                 diag["errors"].append(str(err))
+        if pool:
+            floor = pool[0].score * (RELEVANCE_FLOOR if diag["embedding"] else RELEVANCE_FLOOR_KEYWORDS)
+            kept = [p for p in pool if p.score >= floor]
+            diag["below_floor"] = len(pool) - len(kept)
+            pool = kept
         chosen, per_doc = [], Counter()
         for p in pool:
             if per_doc[p.doc_key] >= 2:
@@ -1325,18 +1492,51 @@ class Library:
         diag["ms"] = int((time.monotonic() - started) * 1000)
         return chosen, diag
 
+    def retrieve_cached(self, question: str, k: int = 6) -> Tuple[List[Passage], dict]:
+        """retrieve(), remembered for RETRIEVAL_TTL: the instant quoted answer and the model answer the browser
+        asks for next get the same numbered sources, and the model starts without searching again. Results
+        with retrieval errors (kiwix-serve or Ollama down) are not remembered."""
+        key = f"{k}|{' '.join(question.lower().split())}"
+        now = time.monotonic()
+        with self._retrievals_lock:
+            hit = self._retrievals.get(key)
+            if hit and now - hit[0] < RETRIEVAL_TTL:
+                self._retrievals.move_to_end(key)
+                return list(hit[1]), dict(hit[2], cached=True)
+        passages, diag = self.retrieve(question, k)
+        if not diag.get("errors"):
+            with self._retrievals_lock:
+                self._retrievals[key] = (now, list(passages), dict(diag))
+                while len(self._retrievals) > RETRIEVAL_CACHE_SIZE:
+                    self._retrievals.popitem(last=False)
+        return passages, diag
+
     # ---- answering
     def ask(self, question: str, *, use_model: bool = True, k: int = 6,
-            link: Optional[Callable[[dict], Optional[str]]] = None) -> dict:
-        if not self.slots.acquire(timeout=2):
+            link: Optional[Callable[[dict], Optional[str]]] = None, model: Optional[str] = None,
+            progress: Optional[Callable[[dict], None]] = None, cancel: Optional[CancelToken] = None,
+            slot_wait: float = 2.0) -> dict:
+        if model is not None and (not isinstance(model, str) or not 0 < len(model) <= 120):
+            raise ValueError("model must be the name of an installed model")
+        if not self.slots.acquire(timeout=slot_wait):
             raise Busy("BLACKBOX is already answering two questions; try again shortly")
         try:
-            return self._ask(question, use_model, k, link)
+            if cancel is not None and cancel.cancelled:
+                raise Cancelled("cancelled")
+            return self._ask(question, use_model, k, link, model, progress, cancel)
         finally:
             self.slots.release()
 
-    def _ask(self, question: str, use_model: bool, k: int, link) -> dict:
-        passages, diag = self.retrieve(question, k)
+    def chat_models(self, models: List[dict]) -> List[str]:
+        """Installed models that can write an answer (completion, not embedding-only), largest first."""
+        return [m["name"] for m in sorted(models, key=lambda m: -int(m.get("size") or 0))
+                if "completion" in m.get("capabilities", []) and "embedding" not in m.get("capabilities", [])]
+
+    def _ask(self, question: str, use_model: bool, k: int, link, model: Optional[str] = None,
+             progress: Optional[Callable[[dict], None]] = None, cancel: Optional[CancelToken] = None) -> dict:
+        if progress is not None:
+            progress({"phase": "searching"})
+        passages, diag = self.retrieve_cached(question, k)
         sources = []
         for i, p in enumerate(passages, 1):
             url = None
@@ -1357,7 +1557,13 @@ class Library:
             return result
         if use_model:
             try:
-                chat = self.pick_models(self.ollama.models())[0]
+                installed = self.ollama.models()
+                chat = self.pick_models(installed)[0]
+                if model:
+                    full = model if ":" in model else model + ":latest"
+                    if full not in self.chat_models(installed):
+                        raise ValueError(f"{model} is not an installed answer model")
+                    chat = full
             except ServiceError as err:
                 chat = None
                 result["notes"].append(f"Local model unavailable: {err}")
@@ -1372,12 +1578,14 @@ class Library:
                 timeout = self.answer_timeout or env_int(
                     "BLACKBOX_OLLAMA_TIMEOUT", env_int("BLACKBOX_ANSWER_TIMEOUT", 600, 10, 7200), 10, 7200)
                 context = "\n\n".join(f"[{i}] {p.label()}\n{p.text}" for i, p in enumerate(passages, 1))
+                if progress is not None:
+                    progress({"phase": "loading", "model": chat})
                 try:
                     content, stats = self.ollama.chat(chat, [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": f"Sources:\n{context}\n\nQuestion: {question}"}],
                         options={"temperature": 0.2, "num_ctx": num_ctx, "num_predict": num_predict},
-                        timeout=timeout, think=think)
+                        timeout=timeout, think=think, progress=progress, cancel=cancel)
                 except ServiceError as err:
                     content, stats = "", {}
                     result["notes"].append(f"Local model failed: {err}")
@@ -1425,3 +1633,94 @@ class Library:
         if not use_model:
             result["notes"].append("Extractive answer: the best matching sentences, quoted from the sources.")
         return result
+
+
+class AskJobs:
+    """Model answers that run in the background, so the browser can show the quoted answer at once, report
+    progress (searching, loading the model, thinking, writing; elapsed time; tokens) and cancel.
+
+    A job holds one of the Library's two answer slots while it runs. Finished jobs are kept for KEEP_S so a
+    slow poll still collects the result; at most MAX_JOBS are remembered."""
+
+    MAX_JOBS = 16
+    MAX_RUNNING = 2
+    KEEP_S = 900.0
+
+    def __init__(self, library: "Library"):
+        self.library = library
+        self._jobs: "OrderedDict[str, dict]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    def start(self, question: str, *, model: Optional[str] = None,
+              link: Optional[Callable[[dict], Optional[str]]] = None) -> dict:
+        if model is not None and (not isinstance(model, str) or not 0 < len(model) <= 120):
+            raise ValueError("model must be the name of an installed model")
+        now = time.monotonic()
+        with self._lock:
+            self._expire(now)
+            if sum(j["state"] in ("queued", "running") for j in self._jobs.values()) >= self.MAX_RUNNING:
+                raise Busy("BLACKBOX is already writing two answers; cancel one or wait for it to finish")
+            job = {"id": base64.urlsafe_b64encode(os.urandom(9)).decode("ascii"), "state": "queued",
+                   "phase": "queued", "question": question, "model": model, "tokens": 0, "result": None,
+                   "error": None, "began": now, "ended": None, "token": CancelToken()}
+            self._jobs[job["id"]] = job
+            while len(self._jobs) > self.MAX_JOBS:
+                oldest = next((k for k, j in self._jobs.items() if j["ended"] is not None), None)
+                if oldest is None:
+                    break
+                self._jobs.pop(oldest)
+        threading.Thread(target=self._run, args=(job, link), name="blackbox-answer", daemon=True).start()
+        return self.view(job)
+
+    def _run(self, job: dict, link) -> None:
+        def progress(update: dict) -> None:
+            job["phase"] = update.get("phase", job["phase"])
+            if "tokens" in update:
+                job["tokens"] = int(update["tokens"])
+            if update.get("model"):
+                job["model"] = update["model"]
+
+        job["state"] = "running"
+        try:
+            job["result"] = self.library.ask(job["question"], use_model=True, model=job["model"], link=link,
+                                             progress=progress, cancel=job["token"], slot_wait=30)
+            job["state"] = "done"
+        except Cancelled:
+            job["state"] = "cancelled"
+        except (Busy, ServiceError, ValueError) as err:
+            job["state"], job["error"] = "error", str(err)[:300]
+        except Exception as err:  # a job must always finish, or its poller waits forever
+            job["state"], job["error"] = "error", "Internal error while answering"
+            print("BLACKBOX answer job error:", repr(err)[:300], flush=True)
+        finally:
+            job["ended"] = time.monotonic()
+
+    def _expire(self, now: float) -> None:
+        for key in [k for k, j in self._jobs.items() if j["ended"] is not None and now - j["ended"] > self.KEEP_S]:
+            self._jobs.pop(key)
+
+    @staticmethod
+    def view(job: dict) -> dict:
+        end = job["ended"] if job["ended"] is not None else time.monotonic()
+        out = {k: job[k] for k in ("id", "state", "phase", "model", "tokens", "error")}
+        out["elapsed_s"] = round(end - job["began"], 1)
+        out["result"] = job["result"] if job["state"] == "done" else None
+        return out
+
+    def get(self, job_id: str) -> Optional[dict]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+        return self.view(job) if job else None
+
+    def cancel(self, job_id: str) -> Optional[dict]:
+        with self._lock:
+            job = self._jobs.get(job_id)
+        if not job:
+            return None
+        if job["ended"] is None:
+            job["token"].cancel()
+            for _ in range(40):     # usually closes within milliseconds; report the settled state if it does
+                if job["ended"] is not None:
+                    break
+                time.sleep(0.025)
+        return self.view(job)

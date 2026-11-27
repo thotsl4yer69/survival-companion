@@ -1,6 +1,6 @@
-# BLACKBOX + GHOSTLINK v0.5.0 (unreleased, branch `forge-v0.5`)
+# BLACKBOX + GHOSTLINK v0.5.1 (unreleased, branch `forge-v0.5`)
 
-> **0.5.0** adds FORGE (verified Vault builds, `forge/README.md`), cited answers from the Vault's offline library, the ARMORY print library and offline vector maps. It also makes the assistant work with thinking models such as the Vault's Qwen3 4B, and the whole suite pass on Windows. See [RELEASE_NOTES.md](RELEASE_NOTES.md). The v0.4.0 notes below still apply.
+> **0.5.1** reworks the dashboard: a Needs-attention command deck, instant quoted answers with the model answer following, building the ARMORY part library from the app, and plain empty states. **0.5.0** adds FORGE (verified Vault builds, `forge/README.md`), cited answers from the Vault's offline library, the ARMORY print library and offline vector maps. It also makes the assistant work with thinking models such as the Vault's Qwen3 4B, and the whole suite pass on Windows. See [RELEASE_NOTES.md](RELEASE_NOTES.md). The v0.4.0 notes below still apply.
 
 **Offline-first survival operations gateway and printable field hardware.** A genuinely runnable local software release with optional hardware adapters; not a claim of a tested off-grid network. Built to run without internet access once installed and provisioned. The Python runtime core has **zero mandatory third-party dependencies**. Offline map *generation* requires Pillow and Osmium Tool on the build machine; local AI and encyclopaedia require separately installed native runtimes.
 
@@ -158,7 +158,9 @@ Model settings (optional, read at each question; they apply to the Ask panel's c
 | `BLACKBOX_OLLAMA_TIMEOUT` | `600` | seconds to wait (`BLACKBOX_ANSWER_TIMEOUT` is still read). A 4B model on a CPU or a small GPU can take several minutes |
 | `BLACKBOX_OLLAMA_THINK` | unset | `true`/`false`/`low`/`medium`/`high` passes Ollama's `think` option; unset leaves it to the model, which keeps reasoning out of the answer. `false` is faster on hybrid models (e.g. the original Qwen3 1.7B/8B), but thinking-only builds such as the Vault's `qwen3:4b` ignore it and reason inside the answer, which then fails the citation checks |
 
-Search accepts plain questions: common words are dropped and documents are ranked by how many of the remaining terms they contain.
+Search accepts plain questions: common words are dropped and documents are ranked by how many of the remaining terms they contain. Passages scoring under 45 % of the best match (20 % without an embedding model) are left out.
+
+The Ask panel answers in two steps: the best matching sentences are quoted within seconds (`POST /api/ask` with `use_model: false`), then, if a model is chosen, the model's answer is written in the background from the same numbered sources and replaces the quoted one. The background answer is a job: `POST /api/ask/jobs {"question", "model"}` returns `202 {id, state, phase, tokens, elapsed_s}`; `GET /api/ask/jobs/<id>` reports progress (phase `queued`, `searching`, `loading`, `thinking` or `writing`) and, once `state` is `done`, the full answer in `result`; `DELETE /api/ask/jobs/<id>` cancels it and closes the connection to Ollama, which stops generating. At most two answers run at once. `model` must be an installed model that can write answers; leave it out for the default. Finished jobs are kept for 15 minutes.
 
 For raster maps, supply a `.mbtiles` file compatible with the MBTiles SQLite schema, set `BLACKBOX_MBTILES=/absolute/path/to/map.mbtiles`, and restart. `metadata.format` must be `png`, `jpg`, `jpeg`, or `webp`. The waypoint screen provides a simple offline tile viewer centered on your first saved waypoint; no map data is bundled, and the viewer does not compute routes. Vector MBTiles and live navigation are not supported. Export saved waypoints as GPX or GeoJSON.
 

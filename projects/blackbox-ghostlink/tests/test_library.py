@@ -146,6 +146,9 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
     thinking = ""
     done_reason = "stop"
     reject_think = False
+    stream_delay = 0.0      # seconds before each streamed chunk (simulates a slow model)
+    load_delay = 0.0        # seconds before the first streamed byte (simulates loading the model)
+    aborted = 0             # streamed replies the client hung up on (what makes the real Ollama stop)
     chats: list = []
     models = [{"name": "qwen3:4b", "size": 2500000000, "details": {"family": "qwen3"}},
               {"name": "all-minilm:22m", "size": 46000000, "details": {"family": "bert"}}]
@@ -182,12 +185,38 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             FakeOllama.chats.append(body)
             if FakeOllama.reject_think and "think" in body:
                 return self._json(400, {"error": f'"{body["model"]}" does not support thinking'})
+            if body.get("stream"):
+                return self._stream()
             message = {"role": "assistant", "content": FakeOllama.reply}
             if FakeOllama.thinking:
                 message["thinking"] = FakeOllama.thinking
             return self._json(200, {"message": message, "done": True, "done_reason": FakeOllama.done_reason,
                                     "eval_count": 20, "prompt_eval_count": 300, "total_duration": 1000})
         self._json(404, {"error": "not found"})
+
+
+    def _stream(self):
+        """NDJSON like Ollama's stream=true: thinking chunks, then the answer a few words at a time."""
+        pieces = [{"thinking": w + " "} for w in FakeOllama.thinking.split()]
+        words = FakeOllama.reply.split(" ")
+        pieces += [{"content": " ".join(words[i:i + 3]) + (" " if i + 3 < len(words) else "")}
+                   for i in range(0, len(words), 3)]
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.end_headers()
+            time.sleep(FakeOllama.load_delay)
+            for piece in pieces:
+                time.sleep(FakeOllama.stream_delay)
+                line = {"message": {"role": "assistant", "content": "", **piece}, "done": False}
+                self.wfile.write((json.dumps(line) + "\n").encode())
+                self.wfile.flush()
+            self.wfile.write((json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
+                                          "done_reason": FakeOllama.done_reason, "eval_count": len(pieces),
+                                          "prompt_eval_count": 300, "total_duration": 1000}) + "\n").encode())
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            FakeOllama.aborted += 1
 
 
 def serve(handler):
@@ -414,6 +443,8 @@ class FakeServiceCase(unittest.TestCase):
         FakeOllama.thinking = ""
         FakeOllama.done_reason = "stop"
         FakeOllama.reject_think = False
+        FakeOllama.stream_delay = FakeOllama.load_delay = 0.0
+        FakeOllama.aborted = 0
         FakeOllama.chats = []
 
     def tearDown(self):

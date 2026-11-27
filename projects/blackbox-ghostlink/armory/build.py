@@ -35,7 +35,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 HERE = Path(__file__).resolve().parent
 PARTS = HERE / "parts"
 PROFILES = HERE / "profiles"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 ARMORY_ITEM = "armory-parts"
 VAULT_BASE = "armory/parts"
 PART_ID = re.compile(r"^[a-z0-9][a-z0-9-]{1,47}$")
@@ -442,7 +442,7 @@ def sha256(path: Path) -> str:
 
 
 def build(out: Path, *, part_ids: Optional[List[str]] = None, slice_parts: bool = True,
-          printers: Optional[List[str]] = None, log=print) -> dict:
+          printers: Optional[List[str]] = None, log=print, progress=None) -> dict:
     """Render, check, preview and (optionally) slice every part into `out`. Writes manifest.json and LEDGER.tsv."""
     parts = load_parts()
     chosen = part_ids or sorted(parts)
@@ -462,7 +462,10 @@ def build(out: Path, *, part_ids: Optional[List[str]] = None, slice_parts: bool 
                 "printers": {k: {"title": v["title"], "bed_mm": v["bed_mm"]} for k, v in printer_info.items()
                              if k in printers}, "parts": []}
     ledger = ["part\tfile\tsha256\tlicence\tcommercial\tauthor\tversion\tsource_sha256\n"]
-    for pid in chosen:
+    for number, pid in enumerate(chosen):
+        if progress:
+            progress({"done": number, "total": len(chosen), "part": pid, "title": parts[pid]["title"],
+                      "slicing": bool(orca)})
         spec = parts[pid]
         folder = out / pid
         folder.mkdir(parents=True, exist_ok=True)
@@ -501,6 +504,8 @@ def build(out: Path, *, part_ids: Optional[List[str]] = None, slice_parts: bool 
         manifest["parts"].append(entry)
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     (out / "LEDGER.tsv").write_text("".join(ledger), encoding="utf-8")
+    if progress:
+        progress({"done": len(chosen), "total": len(chosen), "part": "", "title": "", "slicing": bool(orca)})
     return manifest
 
 
@@ -514,7 +519,8 @@ def _load_forge():
     return module
 
 
-def publish(vault_root: Path, *, part_ids: Optional[List[str]] = None, slice_parts: bool = True, log=print) -> int:
+def publish(vault_root: Path, *, part_ids: Optional[List[str]] = None, slice_parts: bool = True, log=print,
+            progress=None) -> int:
     """Build into a staging folder, then copy into the Vault under armory/parts/ with SHA-256 records."""
     forge = _load_forge()
     vault = forge.Vault.open(Path(vault_root))
@@ -522,7 +528,7 @@ def publish(vault_root: Path, *, part_ids: Optional[List[str]] = None, slice_par
         vault = forge.Vault.open(vault.root)
         staging = vault.meta / "armory-build"
         shutil.rmtree(staging, ignore_errors=True)
-        manifest = build(staging, part_ids=part_ids, slice_parts=slice_parts, log=log)
+        manifest = build(staging, part_ids=part_ids, slice_parts=slice_parts, log=log, progress=progress)
         old = vault.index["items"].get(ARMORY_ITEM, {})
         files = {rec["path"]: rec for rec in old.get("files", [])} if part_ids else {}
         if part_ids:                                    # partial rebuild: keep the other parts, merge the manifest

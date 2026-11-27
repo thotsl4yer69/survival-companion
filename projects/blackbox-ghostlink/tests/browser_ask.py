@@ -75,14 +75,35 @@ def main() -> int:
             assert "Offline library (kiwix-serve)" in card, card
             if expect_book:
                 assert expect_book in card, card
-            assert page.is_checked("#use-model"), "model checkbox should default on when a model is installed"
-            print("library card:", " | ".join(card.splitlines()[:8]))
+            chosen = page.input_value("#ask-model")
+            assert chosen, "the installed answer model should be chosen by default"
+            print("library card:", " | ".join(card.splitlines()[:8]), "| answer model:", chosen)
+            if not args.live:
+                fakes.FakeOllama.stream_delay = 0.25     # slow enough to see the quoted answer first
             page.fill('#knowledge-form input[name="question"]', question)
             page.click("#ask-btn")
-            page.wait_for_selector(".answer h4", timeout=300_000)
-            page.wait_for_selector("#ask-btn:text-is('Ask')", timeout=300_000)
+            # phase 1: the quoted answer and a progress strip, within seconds
+            page.wait_for_selector(".answer h4:has-text('QUOTED FROM THE LIBRARY')", timeout=30_000)
+            page.wait_for_selector("#ask-progress:has-text('Writing a fuller answer')", timeout=10_000)
+            page.wait_for_selector("#ask-btn:text-is('Ask')", timeout=10_000)
+            print("quoted first:", page.inner_text(".answer p")[:160].replace("\n", " "))
+            if not args.live:
+                page.wait_for_selector("#ask-progress-detail:has-text('tokens')", timeout=30_000)
+                # cancel keeps the quoted answer; retry writes the model answer
+                page.click("#ask-cancel")
+                page.wait_for_selector("#ask-progress:has-text('Model answer cancelled')", timeout=5_000)
+                assert "QUOTED" in page.inner_text(".answer h4")
+                page.click("#ask-retry")
+            # phase 2: the model's answer replaces the quoted one
+            page.wait_for_selector(".answer h4:has-text('LOCAL MODEL')", timeout=600_000)
+            assert not page.locator("#ask-progress").count(), "progress strip should go once the answer is in"
             heading = page.inner_text(".answer h4")
-            assert "LOCAL MODEL" in heading, heading + " / " + page.inner_text(".answer")
+            cited = {int(c) for c in page.eval_on_selector_all(".answer .cite", "els => els.map(e => e.dataset.cite)")}
+            listed = {int(n) for n in page.eval_on_selector_all(
+                "#knowledge-results > ol.sources > li", "els => els.map(e => e.id.slice(4))")}
+            assert cited == listed, (cited, listed)       # cited sources first; the rest folded away
+            if page.locator(".moresrc").count():
+                assert not page.locator(".moresrc").get_attribute("open") and "not cited" in page.inner_text(".moresrc summary")
             cites = page.locator(".answer .cite")
             assert cites.count() >= 1, page.inner_text(".answer")
             print("answer:", page.inner_text(".answer p")[:300])
@@ -100,6 +121,7 @@ def main() -> int:
                     csp = response.headers.get("content-security-policy", "")
                     assert csp.startswith("sandbox") and "allow-same-origin" not in csp, csp
                 print(f"source {i + 1} opens: HTTP {response.status} {ctype}")
+            page.evaluate("document.querySelectorAll('.moresrc').forEach(d => { d.open = true; })")
             article = page.locator('.sources li[data-kind="article"] a.btn')
             if article.count():                   # a click opens the page in a new, sandboxed tab
                 with page.expect_popup() as info:

@@ -36,7 +36,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 VAULT_SCHEMA = 1
 CATALOG_SCHEMA = 2
 CHUNK = 1 << 20

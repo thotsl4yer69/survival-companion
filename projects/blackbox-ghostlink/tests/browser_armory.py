@@ -66,7 +66,11 @@ def main() -> int:
             page.wait_for_selector("#m-service:text-is('ONLINE')")
             page.click('[data-tab="armory"]')
             page.wait_for_selector('.partcard[data-part="hose-barb-coupler"] img')
+            images = page.locator(".partcard img")
+            for i in range(images.count()):       # previews are lazy-loaded: bring each one on screen first
+                images.nth(i).scroll_into_view_if_needed()
             page.wait_for_load_state("networkidle")
+            page.wait_for_timeout(300)
             sizes = page.eval_on_selector_all(".partcard img", "imgs => imgs.map(i => i.naturalWidth)")
             assert sizes and all(w > 0 for w in sizes), sizes
             card = page.inner_text('.partcard[data-part="hose-barb-coupler"]')
