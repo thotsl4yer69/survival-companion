@@ -149,6 +149,24 @@ class StreamingTests(FakeServiceCase):
         self.assertGreater(phases[-1]["tokens"], 3)
         self.assertGreater(streamed["generation"]["thinking_chars"], 10)
 
+    def test_chunked_stream_like_the_real_ollama(self):
+        FakeOllama.chunked = True
+        FakeOllama.thinking = "Boil it."
+        phases = []
+        r = self.lib().ask(GIARDIA, progress=lambda u: phases.append(u["phase"]))
+        self.assertEqual(r["mode"], "model")
+        self.assertEqual(r["answer"], self.lib().ask(GIARDIA)["answer"])
+        self.assertIn("thinking", phases)
+        self.assertIn("writing", phases)
+
+    def test_streamed_request_retries_without_think_when_refused(self):
+        FakeOllama.reject_think = True
+        with mock.patch.dict(os.environ, {"BLACKBOX_OLLAMA_THINK": "true"}):
+            r = self.lib().ask(GIARDIA, progress=lambda u: None)
+        self.assertEqual(r["mode"], "model")
+        self.assertNotIn("think", FakeOllama.chats[-1])
+        self.assertTrue(FakeOllama.chats[-1]["stream"])
+
     def test_cancel_while_the_model_loads_stops_at_once_and_hangs_up_on_ollama(self):
         FakeOllama.load_delay = 1.5
         token = library.CancelToken()

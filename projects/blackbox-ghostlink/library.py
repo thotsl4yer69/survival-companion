@@ -39,7 +39,7 @@ import xml.etree.ElementTree as ET
 from collections import Counter, OrderedDict
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Iterator
 
 DOC_INDEX_SCHEMA = 1
 DOC_INDEX_REL = "knowledge/index/documents.sqlite3"
@@ -799,6 +799,134 @@ def is_cloud_model(entry: dict) -> bool:
     return bool(entry.get("remote_host") or entry.get("remote_model")) or tag == "cloud" or tag.endswith("-cloud")
 
 
+class _StreamTimeout(Exception):
+    pass
+
+
+class _HTTPStream:
+    """Minimal HTTP/1.1 client for one streamed POST to a loopback service. Reads in short steps so a cancel
+    or the overall deadline is noticed promptly; understands chunked, Content-Length and close-delimited bodies.
+    Never used for anything but a loopback URL that check_local_url has already accepted."""
+
+    STEP = 0.25
+
+    def __init__(self, host: str, port: int, cancel: Optional[CancelToken], deadline: float):
+        self.host, self.port, self.cancel, self.deadline = host, port, cancel, deadline
+        self.sock: Optional[socket.socket] = None
+        self.buf = bytearray()
+        self.eof = False
+
+    def _check(self) -> None:
+        if self.cancel is not None and self.cancel.cancelled:
+            raise Cancelled("cancelled")
+        if time.monotonic() >= self.deadline:
+            raise _StreamTimeout()
+
+    def _fill(self) -> bool:
+        """Read more bytes into the buffer; False at end of stream."""
+        while True:
+            self._check()
+            try:
+                data = self.sock.recv(65536)
+            except socket.timeout:
+                continue
+            if not data:
+                self.eof = True
+                return False
+            self.buf += data
+            return True
+
+    def _take_until(self, marker: bytes, limit: int = 1 << 20) -> bytes:
+        while True:
+            at = self.buf.find(marker)
+            if at >= 0:
+                out = bytes(self.buf[:at])
+                del self.buf[:at + len(marker)]
+                return out
+            if len(self.buf) > limit:
+                raise ServiceError("oversized reply from Ollama")
+            if not self._fill():
+                raise ServiceError("Ollama closed the connection mid-reply")
+
+    def _take(self, n: int) -> bytes:
+        while len(self.buf) < n:
+            if not self._fill():
+                raise ServiceError("Ollama closed the connection mid-reply")
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def post(self, path: str, payload: bytes, host_header: str) -> Tuple[int, bytes]:
+        """Send the request and read the headers. Returns (status, b"") for 200, else (status, error body)."""
+        self._check()
+        self.sock = socket.create_connection((self.host, self.port),
+                                             timeout=max(0.1, min(10.0, self.deadline - time.monotonic())))
+        self.sock.sendall(f"POST {path} HTTP/1.1\r\nHost: {host_header}\r\nContent-Type: application/json\r\n"
+                          f"Content-Length: {len(payload)}\r\nAccept: application/x-ndjson\r\nConnection: close\r\n"
+                          "\r\n".encode("ascii") + payload)
+        self.sock.settimeout(self.STEP)
+        head = self._take_until(b"\r\n\r\n", 65536).decode("iso-8859-1").split("\r\n")
+        try:
+            status = int(head[0].split(" ", 2)[1])
+        except (IndexError, ValueError):
+            raise ServiceError("malformed reply from Ollama") from None
+        headers = {}
+        for line in head[1:]:
+            name, _, value = line.partition(":")
+            headers[name.strip().lower()] = value.strip()
+        self.chunked = "chunked" in headers.get("transfer-encoding", "").lower()
+        self.length = int(headers["content-length"]) if headers.get("content-length", "").isdigit() else None
+        if status != 200:
+            return status, b"".join(self.body())[:65536]
+        return status, b""
+
+    def body(self) -> Iterator[bytes]:
+        if self.chunked:
+            while True:
+                size = int(self._take_until(b"\r\n", 1024).split(b";")[0].strip() or b"0", 16)
+                if size == 0:
+                    return
+                yield self._take(size)
+                self._take_until(b"\r\n", 1024)
+        elif self.length is not None:
+            left = self.length
+            while left > 0:
+                if not self.buf and not self._fill():
+                    raise ServiceError("Ollama closed the connection mid-reply")
+                piece = bytes(self.buf[:left])
+                del self.buf[:len(piece)]
+                left -= len(piece)
+                yield piece
+        else:
+            while True:
+                if self.buf:
+                    piece = bytes(self.buf)
+                    self.buf.clear()
+                    yield piece
+                if not self._fill():
+                    if self.buf:
+                        yield bytes(self.buf)
+                        self.buf.clear()
+                    return
+
+    def lines(self) -> Iterator[bytes]:
+        pending = b""
+        for piece in self.body():
+            pending += piece
+            *complete, pending = pending.split(b"\n")
+            yield from complete
+            if len(pending) > (1 << 20):
+                raise ServiceError("oversized line in Ollama's reply")
+        if pending:
+            yield pending
+
+    def close(self) -> None:
+        if self.sock is not None:
+            with contextlib.suppress(OSError):
+                self.sock.close()
+            self.sock = None
+
+
 class OllamaClient:
     def __init__(self, base_url: str = DEFAULT_OLLAMA_URL, timeout: float = 240.0):
         self.base = check_local_url(base_url, "Ollama address")
@@ -883,92 +1011,58 @@ class OllamaClient:
     def _chat_stream(self, body: dict, timeout: float, progress: Optional[Callable[[dict], None]],
                      cancel: Optional[CancelToken]) -> Tuple[int, dict]:
         """POST /api/chat with stream=true: report progress per chunk, stop when cancelled or past the deadline.
-        Returns (status, data) in the shape of the non-streamed reply."""
+        Returns (status, data) in the shape of the non-streamed reply.
+
+        A plain socket read in 0.25 s steps, so cancel and the deadline are noticed within a quarter of a second
+        on every OS, including while Ollama is still loading the model or reading the prompt (no output yet).
+        Closing the socket is what makes Ollama stop generating."""
         parts = urllib.parse.urlsplit(self.base)
         closed = loopback_closed(self.base)
         if closed:
             raise ServiceError(f"{parts.netloc} unreachable: nothing is listening ({closed})")
-        if cancel is not None and cancel.cancelled:
-            raise Cancelled("cancelled")
-        conn = http.client.HTTPConnection(parts.hostname, parts.port or 80, timeout=timeout)
-        aborted = threading.Event()
-        held: List[socket.socket] = []      # http.client drops conn.sock for close-delimited replies; keep our own
-
-        def abort():
-            aborted.set()
-            for sock in held:
-                with contextlib.suppress(OSError):
-                    sock.shutdown(socket.SHUT_RDWR)
-            with contextlib.suppress(Exception):
-                conn.close()
-
-        unhook = cancel.hook(abort) if cancel is not None else (lambda: None)
-        deadline = time.monotonic() + timeout
-        timer = threading.Timer(timeout, abort)
-        timer.daemon = True
-        timer.start()
         content: List[str] = []
         thinking: List[str] = []
         final: dict = {}
         chunks = 0
+        stream = _HTTPStream(parts.hostname, parts.port or 80, cancel, time.monotonic() + timeout)
         try:
-            try:
-                conn.connect()
-                held.append(conn.sock)
-                if aborted.is_set():
-                    raise OSError("cancelled")
-                conn.request("POST", (parts.path.rstrip("/") or "") + "/api/chat", json.dumps(body).encode("utf-8"),
-                             {"Content-Type": "application/json"})
-                resp = conn.getresponse()
-                if resp.status != 200:
-                    raw = resp.read(65536)
-                    try:
-                        return resp.status, parse_json(raw)
-                    except ServiceError:
-                        return resp.status, {"error": raw[:200].decode("utf-8", "replace")}
-                while True:
-                    line = resp.readline(1 << 20)
-                    if not line:
-                        break
-                    if not line.strip():
-                        continue
-                    try:
-                        chunk = json.loads(line.decode("utf-8"))
-                    except (UnicodeDecodeError, ValueError):
-                        raise ServiceError("malformed streamed reply from Ollama") from None
-                    if not isinstance(chunk, dict):
-                        continue
-                    if chunk.get("error"):
-                        raise ServiceError(f"Ollama chat failed: {str(chunk['error'])[:200]}")
-                    message = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
-                    if message.get("content"):
-                        content.append(str(message["content"]))
-                    if message.get("thinking"):
-                        thinking.append(str(message["thinking"]))
-                    chunks += 1
-                    if progress is not None:
-                        progress({"phase": "writing" if content else "thinking", "tokens": chunks})
-                    if chunk.get("done"):
-                        final = chunk
-                        break
-            except NETWORK_ERRORS as err:
-                if cancel is not None and cancel.cancelled:
-                    raise Cancelled("cancelled") from None
-                if aborted.is_set() or time.monotonic() >= deadline:
-                    raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
-                                       "BLACKBOX_OLLAMA_TIMEOUT or use a smaller model") from None
-                raise ServiceError(f"{parts.netloc} unreachable: {getattr(err, 'reason', err)}") from None
+            status, raw = stream.post((parts.path.rstrip("/") or "") + "/api/chat",
+                                      json.dumps(body).encode("utf-8"), f"{parts.hostname}:{parts.port or 80}")
+            if status != 200:
+                try:
+                    return status, parse_json(raw)
+                except ServiceError:
+                    return status, {"error": raw[:200].decode("utf-8", "replace")}
+            for line in stream.lines():
+                if not line.strip():
+                    continue
+                try:
+                    chunk = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    raise ServiceError("malformed streamed reply from Ollama") from None
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("error"):
+                    raise ServiceError(f"Ollama chat failed: {str(chunk['error'])[:200]}")
+                message = chunk.get("message") if isinstance(chunk.get("message"), dict) else {}
+                if message.get("content"):
+                    content.append(str(message["content"]))
+                if message.get("thinking"):
+                    thinking.append(str(message["thinking"]))
+                chunks += 1
+                if progress is not None:
+                    progress({"phase": "writing" if content else "thinking", "tokens": chunks})
+                if chunk.get("done"):
+                    final = chunk
+                    break
+        except _StreamTimeout:
+            raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
+                               "BLACKBOX_OLLAMA_TIMEOUT or use a smaller model") from None
+        except NETWORK_ERRORS as err:
+            raise ServiceError(f"{parts.netloc} unreachable: {getattr(err, 'reason', err)}") from None
         finally:
-            timer.cancel()
-            unhook()
-            with contextlib.suppress(Exception):
-                conn.close()
-        if cancel is not None and cancel.cancelled:
-            raise Cancelled("cancelled")
+            stream.close()
         if not final:
-            if aborted.is_set():
-                raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
-                                   "BLACKBOX_OLLAMA_TIMEOUT or use a smaller model")
             raise ServiceError("Ollama closed the answer stream before it finished")
         data = {k: final[k] for k in ("total_duration", "load_duration", "prompt_eval_count", "eval_count",
                                       "eval_duration", "done_reason") if k in final}

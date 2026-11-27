@@ -149,6 +149,7 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
     stream_delay = 0.0      # seconds before each streamed chunk (simulates a slow model)
     load_delay = 0.0        # seconds before the first streamed byte (simulates loading the model)
     aborted = 0             # streamed replies the client hung up on (what makes the real Ollama stop)
+    chunked = False         # HTTP/1.1 chunked transfer, as the real Ollama streams
     chats: list = []
     models = [{"name": "qwen3:4b", "size": 2500000000, "details": {"family": "qwen3"}},
               {"name": "all-minilm:22m", "size": 46000000, "details": {"family": "bert"}}]
@@ -201,20 +202,36 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         words = FakeOllama.reply.split(" ")
         pieces += [{"content": " ".join(words[i:i + 3]) + (" " if i + 3 < len(words) else "")}
                    for i in range(0, len(words), 3)]
+        chunked = FakeOllama.chunked
+
+        def emit(obj, split=False):
+            data = (json.dumps(obj) + "\n").encode()
+            if chunked:      # split a line across chunks too: the client must join them
+                halves = [data[:len(data) // 2], data[len(data) // 2:]] if split else [data]
+                for h in halves:
+                    self.wfile.write(b"%x\r\n" % len(h) + h + b"\r\n")
+            else:
+                self.wfile.write(data)
+            self.wfile.flush()
+
         try:
+            if chunked:
+                self.protocol_version = "HTTP/1.1"
+                self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
             time.sleep(FakeOllama.load_delay)
-            for piece in pieces:
+            for n, piece in enumerate(pieces):
                 time.sleep(FakeOllama.stream_delay)
-                line = {"message": {"role": "assistant", "content": "", **piece}, "done": False}
-                self.wfile.write((json.dumps(line) + "\n").encode())
+                emit({"message": {"role": "assistant", "content": "", **piece}, "done": False}, split=n % 2 == 1)
+            emit({"message": {"role": "assistant", "content": ""}, "done": True, "done_reason": FakeOllama.done_reason,
+                  "eval_count": len(pieces), "prompt_eval_count": 300, "total_duration": 1000})
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
                 self.wfile.flush()
-            self.wfile.write((json.dumps({"message": {"role": "assistant", "content": ""}, "done": True,
-                                          "done_reason": FakeOllama.done_reason, "eval_count": len(pieces),
-                                          "prompt_eval_count": 300, "total_duration": 1000}) + "\n").encode())
-            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             FakeOllama.aborted += 1
 
@@ -445,6 +462,7 @@ class FakeServiceCase(unittest.TestCase):
         FakeOllama.reject_think = False
         FakeOllama.stream_delay = FakeOllama.load_delay = 0.0
         FakeOllama.aborted = 0
+        FakeOllama.chunked = False
         FakeOllama.chats = []
 
     def tearDown(self):

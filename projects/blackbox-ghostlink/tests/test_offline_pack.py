@@ -131,6 +131,7 @@ class TestAssets(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'symlink'):
             prepare.fetch_one('mini',self.catalog['sources']['mini'],self.data,opener=FixtureOpener(b'GGUF'+b'A'*20))
 
+@unittest.skipIf(mapbuild.Image is None, 'Pillow not installed (pip install Pillow)')
 class TestRaster(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
