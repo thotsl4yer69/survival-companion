@@ -606,7 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--port", type=int, default=int(os.environ.get("BLACKBOX_PORT", "8765")))
     p.add_argument("--kiwix-port", type=int, default=8790)
     p.add_argument("--ollama-port", type=int, default=11434)
-    p.add_argument("--model", help="answer model (default: best installed, qwen3:4b first)")
+    p.add_argument("--model", help="answer model (default: best installed, qwen3:4b-instruct-2507 first)")
     p.add_argument("--timeout", type=float, default=180, help="seconds to wait for kiwix-serve/Ollama to start")
     p.add_argument("--open", action="store_true", help="open the dashboard in the browser when ready")
     p.add_argument("--check", action="store_true", help="show the plan and exit")

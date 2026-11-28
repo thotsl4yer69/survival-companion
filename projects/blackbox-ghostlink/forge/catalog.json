@@ -46,7 +46,17 @@
       "kind": "ollama",
       "model": "qwen3",
       "tag": "4b",
-      "title": "Qwen3 4B (default resident model on the Orin)",
+      "title": "Qwen3 4B thinking (reasons before answering: better on hard questions, much slower)",
+      "category": "ai",
+      "approx_gb": 2.5,
+      "licence": "Apache-2.0",
+      "commercial": "yes"
+    },
+    "ai-qwen3-4b-instruct": {
+      "kind": "ollama",
+      "model": "qwen3",
+      "tag": "4b-instruct-2507-q4_K_M",
+      "title": "Qwen3 4B Instruct 2507 (default answer model: answers straight away, no thinking phase)",
       "category": "ai",
       "approx_gb": 2.5,
       "licence": "Apache-2.0",
@@ -1096,7 +1106,7 @@
       ]
     },
     "scout": {
-      "title": "Grab-and-go survival core (~25 GB): survival + medical libraries, repair, Qwen3 4B, runtimes for Orin and Windows",
+      "title": "Grab-and-go survival core (~25 GB): survival + medical libraries, repair, Qwen3 4B Instruct, runtimes for Orin and Windows",
       "items": [
         "zimgit-post-disaster",
         "zimgit-water",
@@ -1114,7 +1124,7 @@
         "se-ham",
         "se-mechanics",
         "worldfactbook",
-        "ai-qwen3-4b",
+        "ai-qwen3-4b-instruct",
         "ai-nomic-embed",
         "rt-ollama-arm64",
         "rt-ollama-jetpack6",
@@ -1180,6 +1190,7 @@
         "gutenberg-t",
         "gutenberg-r",
         "trueprepper",
+        "ai-qwen3-4b",
         "ai-qwen3-1.7b",
         "ai-qwen3-8b",
         "gguf-qwen2.5-1.5b",

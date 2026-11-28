@@ -85,7 +85,10 @@ for code, gb, title in [("s", 4.2, "agriculture"), ("t", 12, "technology"), ("r"
           "medical" if code == "r" else "education", gb, GUT, "yes")
 kiwix("khanacademy", "other", "khanacademy_en_all", "Khan Academy (2023 snapshot)", "education", 168, "CC BY-NC-SA 3.0", "no")
 # --- AI (Ollama native store)
-ollama("ai-qwen3-4b", "qwen3", "4b", "Qwen3 4B (default resident model on the Orin)", 2.5, "Apache-2.0", "yes")
+ollama("ai-qwen3-4b-instruct", "qwen3", "4b-instruct-2507-q4_K_M",
+       "Qwen3 4B Instruct 2507 (default answer model: answers straight away, no thinking phase)", 2.5, "Apache-2.0", "yes")
+ollama("ai-qwen3-4b", "qwen3", "4b", "Qwen3 4B thinking (reasons before answering: better on hard questions, much slower)",
+       2.5, "Apache-2.0", "yes")
 ollama("ai-nomic-embed", "nomic-embed-text", "latest", "nomic-embed-text embeddings (document search)", 0.27, "Apache-2.0", "yes")
 ollama("ai-qwen3-1.7b", "qwen3", "1.7b", "Qwen3 1.7B (fast fallback)", 1.36, "Apache-2.0", "yes")
 ollama("ai-qwen3-8b", "qwen3", "8b", "Qwen3 8B (desktop, or Orin on demand)", 5.2, "Apache-2.0", "yes")
@@ -138,10 +141,10 @@ profiles = {
    "zimgit-water", "wikipedia-en-100", "ai-all-minilm", "ai-smollm2-135m", "gguf-smollm2-135m", "rt-kiwix-linux-x86_64", "rt-kiwix-windows",
    "map-bendigo-test", "rt-pmtiles-linux-x86_64", "rt-pmtiles-windows"]},
  "lab-linux": {"title": "x86-64 Linux runtimes for testing a Vault on a Linux PC", "items": ["rt-ollama-linux-amd64", "rt-kiwix-linux-x86_64", "rt-pmtiles-linux-x86_64"]},
- "scout": {"title": "Grab-and-go survival core (~25 GB): survival + medical libraries, repair, Qwen3 4B, runtimes for Orin and Windows", "items": [
+ "scout": {"title": "Grab-and-go survival core (~25 GB): survival + medical libraries, repair, Qwen3 4B Instruct, runtimes for Orin and Windows", "items": [
    "zimgit-post-disaster", "zimgit-water", "zimgit-knots", "zimgit-medicine", "zimgit-food-preparation", "appropedia", "cd3wd", "ready-gov",
    "wikipedia-medicine", "mdwiki", "wikipedia-top", "ifixit", "se-outdoors", "se-ham", "se-mechanics", "worldfactbook",
-   "ai-qwen3-4b", "ai-nomic-embed", "rt-ollama-arm64", "rt-ollama-jetpack6", "rt-ollama-windows", "rt-kiwix-aarch64", "rt-kiwix-windows",
+   "ai-qwen3-4b-instruct", "ai-nomic-embed", "rt-ollama-arm64", "rt-ollama-jetpack6", "rt-ollama-windows", "rt-kiwix-aarch64", "rt-kiwix-windows",
    "rt-pmtiles-windows", "rt-pmtiles-arm64", "map-world-z6", "map-australia-z10", "map-victoria-z15"]},
  "field": {"title": "Full field library (~140 GB, includes scout): all of Wikipedia (text), manuals, Stack Exchange, Gutenberg agriculture/tech/medicine, extra models", "extends": ["scout"], "items": [
    "wikipedia-nopic", "wikibooks", "wikivoyage", "energypedia", "gardenology", "armypubs", "irp-military-medicine", "medlineplus", "cdc-travel",
@@ -149,7 +152,7 @@ profiles = {
    "se-engineering", "se-raspberrypi", "se-arduino", "se-woodworking", "se-sustainability", "se-bicycles", "se-chemistry", "se-biology",
    "se-physics", "se-earthscience", "se-medicalsciences", "se-security", "se-pets", "se-parenting", "osm-wiki", "openwrt", "mdn", "archwiki",
    "opsec-bible", "phet", "libretexts-chem", "libretexts-eng", "libretexts-bio", "libretexts-phys", "gutenberg-s", "gutenberg-t", "gutenberg-r",
-   "trueprepper", "ai-qwen3-1.7b", "ai-qwen3-8b", "gguf-qwen2.5-1.5b", "maps-victoria-osm"]},
+   "trueprepper", "ai-qwen3-4b", "ai-qwen3-1.7b", "ai-qwen3-8b", "gguf-qwen2.5-1.5b", "maps-victoria-osm"]},
  "maximum": {"title": "Everything (~690 GB, needs a 1 TB drive): Wikipedia with images, Survivor Library, Khan Academy, vision models", "extends": ["field"], "items": [
    "wikipedia-maxi", "survivorlibrary", "wiktionary", "wikiversity", "wikispecies", "gutenberg-q", "gutenberg-u", "gutenberg-v", "khanacademy",
    "python-docs", "se-unix", "ai-qwen3.5-4b", "ai-gemma4-e4b", "maps-australia-osm"]},

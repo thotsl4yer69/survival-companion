@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -20,7 +22,8 @@ sys.path.insert(0, str(HERE))
 
 import app  # noqa: E402
 import library  # noqa: E402
-from test_library import OPENER, FakeOllama, FakeServiceCase, dead_url  # noqa: E402
+import test_library  # noqa: E402
+from test_library import OPENER, FakeKiwix, FakeOllama, FakeServiceCase, dead_url, serve  # noqa: E402
 
 GIARDIA = "How do I kill Giardia in water?"
 
@@ -83,6 +86,197 @@ class RetrievalTests(FakeServiceCase):
         with mock.patch.object(library, "RETRIEVAL_TTL", 0.0):
             _, diag = lib.retrieve_cached("bleach")
         self.assertFalse(diag.get("cached"))
+
+
+SE_PAGE = """<html><head><title>How to stop bleeding? - Outdoors Stack Exchange</title></head><body>
+<ol class="s-navigation"><li><a class="s-navigation--item">Questions</a></li></ol>
+<header class="site-header"><a>The Great Outdoors</a></header>
+<div id="question-header"><h1>How to stop bleeding?</h1></div>
+<div class="grid"><span class="fc-light">Asked</span><time class="fromnow">Jan 24 '12 at 20:09</time></div>
+<div class="votecell"><div class="js-voting-container"><div class="js-vote-count">52</div></div></div>
+<div class="postcell"><div class="s-prose"><p>What should I do when a cut keeps bleeding on a hike?</p></div>
+<div class="post-taglist"><a class="post-tag">first-aid</a></div>
+<div class="post-signature"><div class="s-user-card"><a>Some User</a><li class="s-user-card--rep">1,639</li></div></div>
+<div class="comments"><ul><li class="comment"><div class="comment-text"><span class="comment-copy">Duplicate of another question</span>
+<a class="comment-user">Pat</a> <span class="comment-date">May 05 '24 at 06:19</span>
+<div class="unclosed">and this div is never closed</li></ul></div></div>
+<div class="answer"><div class="postcell"><div class="s-prose"><p>Apply firm direct pressure on the wound with a clean cloth.
+Keep pressing for ten minutes without lifting to check.</p></div></div></div>
+</body></html>"""
+
+USWDS_PAGE = """<html><body><a class="usa-skipnav visually-hidden">Skip to main content</a>
+<section class="usa-banner"><p>An official website of the United States government</p></section>
+<div class="usa-language-container"><a class="language-link">Español</a></div>
+<header class="usa-header"><nav class="usa-nav"><ul><li><a>Avalanche</a></li><li><a>Drought</a></li></ul></nav></header>
+<main><h1>Preventing and Treating Burns</h1><p>Cool the burn with cool running water for twenty minutes.</p></main>
+<footer class="usa-footer"><p>Ready.gov footer links</p></footer></body></html>"""
+
+
+class TextQualityTests(unittest.TestCase):
+    def test_forum_page_keeps_posts_and_drops_chrome_votes_users_comments(self):
+        title, blocks = library.html_blocks(SE_PAGE.encode())
+        text = " ".join(t for _, t in blocks)
+        self.assertIn("Apply firm direct pressure", text, "an unclosed div in the comments must not hide the answer")
+        self.assertIn("What should I do when a cut keeps bleeding", text)
+        for junk in ("Questions", "The Great Outdoors", "52", "Some User", "1,639", "Duplicate of", "Pat", "first-aid"):
+            self.assertNotIn(junk, text.replace("Outdoors Stack Exchange", ""), junk)
+
+    def test_agency_page_drops_banner_language_menu_and_footer(self):
+        _, blocks = library.html_blocks(USWDS_PAGE.encode())
+        self.assertEqual(blocks, [("Preventing and Treating Burns",
+                                   "Cool the burn with cool running water for twenty minutes.")])
+
+    def test_hits_that_are_not_content_are_skipped(self):
+        keep = ["www.ready.gov/burns", "questions/9/how-can-you-navigate", "A/Water", "Guide/Replace_Battery",
+                "en/node/2", "Bleeding"]
+        drop = ["www.ready.gov/ar/node/11910", "www.ready.gov/zh-hans/node/1", "www.ready.gov/ht/burns",
+                "questions/tagged/navigation", "questions/tagged/first-aid_page%3D2"]
+        for path in keep:
+            self.assertTrue(library.useful_hit({"path": path, "title": "x"}), path)
+        for path in drop:
+            self.assertFalse(library.useful_hit({"path": path, "title": "x"}), path)
+        self.assertFalse(library.useful_hit({"path": "q", "title": "Highest Voted 'knots' Questions"}))
+
+    def test_topic_phrases(self):
+        cases = {"What are the signs of heat stroke?": (["heat stroke"], ["stroke", "heat"]),
+                 "How do I do CPR on an adult?": ([], ["cpr"]),
+                 "How do I jump start a car?": (["jump start"], ["jump"]),
+                 "How do I treat a deep cut that won't stop bleeding?": (["deep cut", "stop bleeding"],
+                                                                         ["bleeding", "cut"])}
+        for question, expected in cases.items():
+            self.assertEqual(library.topic_phrases(question), expected, question)
+
+    def test_sentences_are_not_split_at_page_references(self):
+        self.assertEqual(library.split_sentences("Sew deep cuts (see Where There Is No Doctor, p. 86). Then rest."),
+                         ["Sew deep cuts (see Where There Is No Doctor, p. 86).", "Then rest."])
+
+    def test_quotes_skip_questions_chatter_and_repeats_and_prefer_instructions(self):
+        def P(text, n):
+            return library.Passage("article", f"T{n}", "Book", text, {"kind": "zim", "book": "b", "path": str(n)})
+        passages = [
+            P("How long should I boil creek water before drinking it on a long hike? Boil water at a rolling boil "
+              "for one minute before drinking it. Most of the bacteria in creek water die well before boiling.", 1),
+            P("Boil water at a rolling boil for one minute before drinking it. asked Jan 24 '12 at 20:09 by "
+              "someone who boils creek water all the time on the trail.", 2),
+            P("38 I'm from British Columbia where we always drink creek water after we boil it for a while. "
+              "Filtered creek water should still be boiled before drinking when you can.", 3)]
+        quotes = [q["text"] for q in library.extractive_answer("How long should I boil creek water?", passages)]
+        self.assertEqual(quotes[0], "Boil water at a rolling boil for one minute before drinking it.")
+        self.assertEqual(len(quotes), len(set(quotes)), "the same sentence quoted twice")
+        for q in quotes:
+            self.assertFalse(q.endswith("?"), q)
+            self.assertNotIn("'12 at", q)
+            self.assertFalse(q.startswith("38 "), q)
+
+    def test_source_prior_prefers_instructions_over_stories_and_forum_threads(self):
+        def P(text, book="manual", source="Manual"):
+            return library.Passage("document", "t", source, text, {"kind": "zim", "book": book, "path": "p"})
+        steps = P("Apply firm pressure to the wound. Raise the injured limb. Keep the person warm and lying down.")
+        story = P('"My mother told him to go cut wood," she said. "He cut his heel string and we thought he would '
+                  'bleed to death, but she could stop blood."')
+        forum = P("Apply firm pressure to the wound. Raise the injured limb. Keep the person warm and lying down.",
+                  "outdoors.stackexchange.com_en_all_2026-10", "The Great Outdoors Q&A")
+        self.assertGreater(library.source_prior(steps), 1.1)
+        self.assertLess(library.source_prior(story), 0.85)
+        self.assertLess(library.source_prior(forum), library.source_prior(steps))
+
+    def test_focus_keeps_the_answering_part_of_a_long_passage(self):
+        filler = "This sentence is about something else entirely and goes on for a while. "
+        text = filler * 12 + "Apply firm pressure to the wound to stop the bleeding. " + filler * 12
+        out = library.focus(text, set(library.terms("stop bleeding wound")), 300)
+        self.assertIn("Apply firm pressure to the wound", out)
+        self.assertLessEqual(len(out), 310)
+        self.assertTrue(out.startswith("… ") and out.endswith(" …"))
+        self.assertEqual(library.focus("Short text.", set(), 300), "Short text.")
+
+
+TITLE_ARTICLES = {
+    "Hypothermia": "<html><head><title>Hypothermia</title></head><body><h1>Hypothermia</h1><p>Hypothermia is a body "
+                   "temperature below 35 degrees. Signs include shivering and confusion. Treat by warming the person "
+                   "gradually with dry clothing and blankets.</p></body></html>",
+    "Deep_Cuts_(A_Perfect_Circle)": "<html><body><p>Deep Cuts is a compilation album.</p></body></html>",
+}
+
+
+class TitleKiwix(FakeKiwix):
+    """A reference book big enough for title lookups, with a redirect entry like real ZIMs have."""
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        q = urllib.parse.parse_qs(url.query)
+        if url.path == "/catalog/v2/entries":
+            entry = ('<entry><id>urn:uuid:99999999-2222-3333-4444-555555555555</id><title>WikiMed</title>'
+                     '<name>wikimed</name><language>eng</language><tags>_ftindex:yes</tags>'
+                     '<articleCount>5000</articleCount><link type="text/html" href="/content/wikimed_2026" /></entry>')
+            return self._send(200, '<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom">' + entry + "</feed>",
+                              "application/atom+xml")
+        if url.path == "/suggest":
+            term = q.get("term", [""])[0].lower()
+            rows = []
+            if term.startswith("hypo"):
+                rows = [{"value": "Hypothermia", "label": "Hypothermia", "kind": "path", "path": "Hypo_redirect"},
+                        {"value": "Hypothermia therapy", "kind": "path", "path": "Hypothermia_therapy"}]
+            elif term.startswith("deep"):
+                rows = [{"value": "Deep Cuts (A Perfect Circle)", "kind": "path", "path": "Deep_Cuts_(A_Perfect_Circle)"}]
+            rows.append({"value": term, "label": f"containing '{term}'", "kind": "pattern"})
+            return self._send(200, json.dumps(rows), "application/json")
+        if url.path == "/search":
+            return self._send(200, '<?xml version="1.0"?><rss version="2.0" xmlns:opensearch="http://a9.com/-/spec/'
+                                   'opensearch/1.1/"><channel><opensearch:totalResults>0</opensearch:totalResults>'
+                                   '</channel></rss>', "application/rss+xml")
+        m = re.fullmatch(r"/content/wikimed_2026/(.*)", url.path)
+        if m:
+            entry = urllib.parse.unquote(m.group(1))
+            if entry == "Hypo_redirect":
+                return self._send(302, b"", headers={"Location": "Hypothermia"})
+            if entry in TITLE_ARTICLES:
+                return self._send(200, TITLE_ARTICLES[entry], "text/html")
+        return self._send(404, "not found", "text/plain")
+
+
+class TitleLookupTests(FakeServiceCase):
+    def setUp(self):
+        super().setUp()
+        self.titles = serve(TitleKiwix)
+        self.addCleanup(self.titles.shutdown)
+        self.kiwix = library.KiwixClient(f"http://127.0.0.1:{self.titles.server_address[1]}")
+
+    def test_exact_title_wins_and_redirects_are_followed(self):
+        hits = self.kiwix.titles(library.topic_phrases("What are the signs of hypothermia and how do I treat it?"))
+        self.assertEqual([h["title"] for h in hits], ["Hypothermia"])
+        title, blocks = self.kiwix.article(hits[0]["book"], hits[0]["path"])
+        self.assertEqual(title, "Hypothermia")
+        self.assertIn("warming the person gradually", " ".join(t for _, t in blocks))
+
+    def test_works_named_in_brackets_are_not_subjects(self):
+        self.assertEqual(self.kiwix.titles((["deep cut"], [])), [])
+
+    def test_title_article_is_retrieved_and_ranked(self):
+        lib = self.lib(kiwix_url=self.kiwix.base)
+        passages, diag = lib.retrieve("What are the signs of hypothermia and how do I treat it?")
+        self.assertEqual(diag["title_hits"], ["Hypothermia"])
+        self.assertEqual(passages[0].title, "Hypothermia")
+
+
+class RetrievalDedupeTests(FakeServiceCase):
+    def test_the_same_text_from_two_collections_is_shown_once(self):
+        body = "Boil water at a rolling boil for one minute to kill Giardia before drinking it from a creek."
+        lib = self.lib(local_search=lambda words, n: [{"slug": "a", "title": "Copy A", "body": body},
+                                                      {"slug": "b", "title": "Copy B", "body": " " + body.upper()}])
+        passages, diag = lib.retrieve("How long do I boil creek water to kill Giardia?")
+        local = [p for p in passages if p.kind == "local"]
+        self.assertEqual(len(local), 1)
+        self.assertGreaterEqual(diag["duplicates"], 1)
+
+    def test_model_reads_focused_passages(self):
+        long_note = ("Unrelated preamble about storage sheds and paint. " * 40 +
+                     "Boil water at a rolling boil for one minute to kill Giardia. " +
+                     "Unrelated closing words about garden tools and fences. " * 40)
+        lib = self.lib(local_search=lambda words, n: [{"slug": "n", "title": "Long note", "body": long_note}])
+        lib.ask("How long do I boil water to kill Giardia?")
+        prompt = FakeOllama.chats[-1]["messages"][-1]["content"]
+        self.assertIn("rolling boil for one minute", prompt)
+        self.assertLess(prompt.count("Unrelated preamble"), 12)
 
 
 class ModelChoiceTests(FakeServiceCase):

@@ -45,8 +45,10 @@ DOC_INDEX_SCHEMA = 1
 DOC_INDEX_REL = "knowledge/index/documents.sqlite3"
 DEFAULT_KIWIX_URL = "http://127.0.0.1:8790"
 DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434"
-# qwen3:4b is the Orin default (2.5 GB resident). Larger models first only if the operator configures them.
-CHAT_PREFERENCE = ("qwen3:4b", "qwen3.5:4b", "qwen3:8b", "gemma4:e4b", "qwen3:1.7b")
+# Qwen3 4B Instruct 2507 is the default (2.5 GB resident, answers without a thinking phase: on a small GPU the
+# thinking build spends minutes reasoning before the first word). Larger models only if the operator chooses.
+CHAT_PREFERENCE = ("qwen3:4b-instruct-2507-q4_K_M", "qwen3:4b-instruct", "qwen3:4b", "qwen3.5:4b", "qwen3:8b",
+                   "gemma4:e4b", "qwen3:1.7b")
 EMBED_PREFERENCE = ("nomic-embed-text:latest", "all-minilm:22m", "all-minilm:latest")
 NOT_COVERED = "The library does not cover this."
 LINK_TTL = 12 * 3600
@@ -268,6 +270,31 @@ def stem(word: str) -> str:
     return word
 
 
+# Verbs and generic words that carry the question's form, not its subject: never an article title to look for.
+NOT_TOPICS = frozenset("""treat treating treatment stop stopping start starting run running keep find finding use
+using do does done tie tying store storing build building make purify long term signs sign symptoms symptom size
+without safe safely work working help helping fix fixing get how what why which when best good bad emergency
+overnight deep wet won don isn doesn didn aren wasn shouldn couldn wouldn ll ve re adult adults child children baby
+infant person people man woman car cars vehicle garage house home room north south east west water food time day
+night way thing knot knots kit""".split())
+
+
+def topic_phrases(question: str, limit: int = 6) -> Tuple[List[str], List[str]]:
+    """Likely article titles in a question: (adjacent word pairs such as "heat stroke", "jump start",
+    "snake bite"; single subject words such as "hypothermia", longest first). Question words, contraction
+    fragments and generic words ("car", "adult") are left out of the single words."""
+    tokens = WORD.findall(question.lower())
+    pairs = []
+    for a, b in zip(tokens, tokens[1:]):
+        if a in STOPWORDS or b in STOPWORDS or len(a) < 2 or len(b) < 2:
+            continue
+        if (a not in NOT_TOPICS or b not in NOT_TOPICS) and not (a in NOT_TOPICS and b in NOT_TOPICS):
+            pairs.append(f"{a} {b}")
+    singles = sorted({w for w in tokens if w not in STOPWORDS and w not in NOT_TOPICS and len(w) >= 3
+                      and not w.isdigit()}, key=lambda w: (-len(w), w))
+    return list(dict.fromkeys(pairs))[:limit], singles[:3]
+
+
 def content_words(text: str, limit: int = 16) -> List[str]:
     """Distinct unstemmed words for engines that stem on their own (Xapian, FTS5 porter)."""
     out: List[str] = []
@@ -309,8 +336,9 @@ def squash(text: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|etc|approx|vs|cf|ca|Dr|Mr|Mrs|Ms|No|Fig|St|Mt|incl|min|max)\.)$",
-                          re.I)
+ABBREVIATION = re.compile(r"(?:\b(?:e\.g|i\.e|etc|approx|vs|cf|ca|Dr|Mr|Mrs|Ms|No|Nos|Fig|Figs|St|Mt|incl|min|max|"
+                          r"p|pp|ch|chap|vol|sec|para|ed|eds|al|Jr|Sr|Prof|Gen|Co|Inc|Ltd|oz|lb|lbs|ft|yd|hr|hrs|"
+                          r"tsp|tbsp|est|avg|dept|ref|refs|eq|resp|cont)\.)$", re.I)
 
 
 def split_sentences(text: str) -> List[str]:
@@ -386,16 +414,24 @@ class _TextExtractor(HTMLParser):
     BLOCK = {"p", "div", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "dd", "dt", "section", "article",
              "blockquote", "pre", "table", "ul", "ol", "caption", "figcaption", "td", "th", "main", "header",
              "details", "summary", "dl", "aside", "figure"}
-    NOISE = re.compile(r"\b(reference|references|reflist|mw-ref|navbox|vertical-navbox|metadata|noprint|"
-                       r"mw-editsection|hatnote|sistersitebox|mw-cite-backlink|catlinks|mw-jump-link)\b")
+    NOISE = re.compile(r"(?<![\w-])(reference|references|reflist|mw-ref|navbox|vertical-navbox|metadata|noprint|"
+                       r"mw-editsection|hatnote|sistersitebox|mw-cite-backlink|catlinks|mw-jump-link|"
+                       # site chrome: US web design system (Ready.gov), Stack Exchange, generic
+                       r"usa-banner|usa-header|usa-nav|usa-navbar|usa-footer|usa-identifier|usa-skipnav|usa-language-container|"
+                       r"usa-breadcrumb|visually-hidden|sr-only|skip-link|language-link|site-header|site-footer|"
+                       r"s-navigation|left-sidebar|s-sidebarwidget|s-user-card|post-signature|js-voting-container|"
+                       r"votecell|js-post-menu|post-menu|post-taglist|comments|comment|js-comments-container|"
+                       r"question-stats|fromnow|relativetime|pager|s-pagination|breadcrumb|breadcrumbs|"
+                       r"navigation|banner|contentinfo|search|toc|share|social)(?![\w-])")
     HEADINGS = {"h1", "h2", "h3", "h4"}
 
     def __init__(self, limit: int):
         super().__init__(convert_charrefs=True)
         self.limit = limit
         self.size = 0
-        self.skip_tag: Optional[str] = None
-        self.skip_depth = 0
+        # Open elements and whether each is inside skipped markup. A lenient stack (an end tag closes everything
+        # opened after its start tag) keeps one unclosed <div> in a page's chrome from hiding the rest of it.
+        self.stack: List[Tuple[str, bool]] = []
         self.heading = ""
         self.in_heading: Optional[str] = None
         self.hbuf: List[str] = []
@@ -411,25 +447,30 @@ class _TextExtractor(HTMLParser):
             self.blocks.append((self.heading, text))
             self.size += len(text)
 
+    @property
+    def skipping(self) -> bool:
+        return bool(self.stack) and self.stack[-1][1]
+
     def handle_starttag(self, tag, attrs):
         if tag == "title":
             self.in_title = True
             return
-        if self.skip_tag:
-            if tag == self.skip_tag:
-                self.skip_depth += 1
-            return
         if tag in self.VOID:
-            if tag == "br":
+            if tag == "br" and not self.skipping:
                 self.buf.append(" ")
+            return
+        if self.skipping:
+            self.stack.append((tag, True))
             return
         cls = ""
         for key, value in attrs:
             if key in ("class", "role") and value:
                 cls += " " + value
         if tag in self.SKIP or (cls and self.NOISE.search(cls)) or (tag == "sup" and "reference" in cls):
-            self.skip_tag, self.skip_depth = tag, 1
+            self._flush()
+            self.stack.append((tag, True))
             return
+        self.stack.append((tag, False))
         if tag in self.HEADINGS:
             self._flush()
             self.in_heading, self.hbuf = tag, []
@@ -440,11 +481,11 @@ class _TextExtractor(HTMLParser):
         if tag == "title":
             self.in_title = False
             return
-        if self.skip_tag:
-            if tag == self.skip_tag:
-                self.skip_depth -= 1
-                if self.skip_depth == 0:
-                    self.skip_tag = None
+        if any(t == tag for t, _ in self.stack):
+            while self.stack:
+                if self.stack.pop()[0] == tag:
+                    break
+        if self.skipping:
             return
         if self.in_heading and tag == self.in_heading:
             self.heading = squash("".join(self.hbuf))[:160]
@@ -457,7 +498,7 @@ class _TextExtractor(HTMLParser):
             if len(self.title) < 300:
                 self.title += data
             return
-        if self.skip_tag or self.size >= self.limit:
+        if self.skipping or self.size >= self.limit:
             return
         if self.in_heading:
             self.hbuf.append(data)
@@ -527,6 +568,29 @@ def bm25_rank(question_terms: Sequence[str], passages: List[Passage], k1: float 
             score += idf * f * (k1 + 1) / (f + k1 * (1 - b + b * dl / avgdl))
         coverage = matched / len(query) if query else 0.0
         p.score = score * (0.5 + coverage) * p.boost
+
+
+def useful_hit(hit: dict) -> bool:
+    """Skip search hits that are not content: translated copies of an English page (Ready.gov keeps them
+    under /fr/, /ru/, /zh-hans/ … with the English title) and Stack Exchange question lists."""
+    path = urllib.parse.unquote(str(hit.get("path", "")))
+    title = str(hit.get("title", ""))
+    if re.search(r"(?:^|/)questions/tagged/|(?:^|/)(?:tags|users|badges)(?:/|$)", path):
+        return False
+    if title.startswith(("Highest Voted ", "Newest ", "Active ", "questions/tagged")):
+        return False
+    host_and_rest = path.split("/", 1)
+    rest = host_and_rest[1] if "." in host_and_rest[0] and len(host_and_rest) > 1 else path
+    first = rest.split("/", 1)[0].lower().replace("_", "-")
+    if "/" in rest and (first in OTHER_LANGUAGES or first.split("-")[0] in OTHER_LANGUAGES and "-" in first):
+        return False
+    return True
+
+
+# Language folders that mark a translated copy of a page (ISO 639-1, plus Chinese script variants).
+OTHER_LANGUAGES = frozenset("""af am ar az be bg bn bs ca cs cy da de el es et fa fi fr ga gu ha he hi hr ht hu hy id
+ig is it ja jv ka kk km kn ko ku ky lo lt lv mg mk ml mn mr ms mt ne nl no pa pl ps pt ro ru rw si sk sl sm so sq sr
+sv sw ta te tg th ti tk tl tr uk ur uz vi xh yo zh zh-hans zh-hant zh-cn zh-tw zu""".split())
 
 
 def cosine(a: Sequence[float], b: Sequence[float]) -> float:
@@ -683,13 +747,81 @@ class KiwixClient:
                          "rank": 1.0 - pos / max(len(items), 1)})
         return hits
 
+    def titles(self, phrases: Tuple[Sequence[str], Sequence[str]], *, limit: int = 2) -> List[dict]:
+        """Articles whose TITLE names what was asked about ("hypothermia" -> WikiMed's "Hypothermia", "heat
+        stroke" -> "Heat stroke"), from reference books (encyclopedias, agency guides, how-to wikis; not forums,
+        not the PDF collections, which the document index covers). Full-text search ranks by word counts and
+        often misses the one article named for the subject; an exact title match is the most precise hit there
+        is. Word pairs are tried first; single words only when no pair names an article ("heat stroke" must not
+        fall back to "Stroke")."""
+        books = [b for b in self.books() if b.get("articles", 0) > 50 and "stackexchange" not in b["book"]
+                 and not b["book"].startswith("zimgit")]
+        pairs, singles = phrases
+        if not books or not (pairs or singles):
+            return []
+
+        def norm(text: str) -> str:
+            return re.sub(r"[^a-z0-9]", "", text.lower())
+
+        def lookup(book: dict, phrase: str) -> List[dict]:
+            want = norm(phrase)
+            forms = {want, want + "s", want + "es", want[:-1] if want.endswith("s") else want}
+            params = urllib.parse.urlencode({"content": book["book"], "term": phrase, "count": 8})
+            try:
+                status, _, raw = http_request(f"{self.base}/suggest?{params}", timeout=self.timeout,
+                                              max_bytes=1 << 20)
+                rows = json.loads(raw.decode("utf-8")) if status == 200 else []
+            except (ServiceError, ValueError, UnicodeDecodeError):
+                return []
+            out = []
+            for row in rows if isinstance(rows, list) else []:
+                if not isinstance(row, dict) or row.get("kind") != "path" or not row.get("path"):
+                    continue
+                label = squash(str(row.get("value") or row.get("label") or ""))
+                label_core = re.sub(r"\s*\|.*$", "", label)                       # "Avalanche | Ready.gov"
+                qualifier = re.search(r"\(([^)]*)\)\s*$", label_core)
+                if qualifier and re.search(r"\b[A-Z][a-z]", qualifier.group(1)):
+                    continue       # "Deep Cuts (A Perfect Circle)": a work or a name, not the subject
+                core = re.sub(r"\s*\([^)]*\)\s*$", "", label_core)               # "Burn (injury)" -> "Burn"
+                if norm(core) in forms:
+                    out.append({"book": book["book"], "path": urllib.parse.quote(str(row["path"]), safe="/%:@!$&'()*+,;=-._~"),
+                                "title": label, "book_title": book["title"], "snippet": "", "rank": 2.0,
+                                "title_match": phrase})
+                    break
+            return out
+
+        def run(group: Sequence[str]) -> List[dict]:
+            if not group:
+                return []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                jobs = [(ph, pool.submit(lookup, b, ph)) for ph in group for b in books]
+                found = [h for _, job in jobs for h in job.result()]
+            order = {ph: i for i, ph in enumerate(group)}
+            found.sort(key=lambda h: order[h["title_match"]])
+            out, seen = [], set()
+            for h in found:
+                if norm(h["title"]) not in seen:       # the same article in WikiMed and MDWiki: keep the first
+                    seen.add(norm(h["title"]))
+                    out.append(h)
+            return out[:limit]
+
+        return run(pairs) or run(singles)
+
     def content_url(self, book: str, path: str) -> str:
         """`path` is already percent-encoded (as kiwix-serve publishes it)."""
         return f"{self.base}/content/{urllib.parse.quote(book, safe='')}/{path}"
 
     def article(self, book: str, path: str) -> Tuple[str, List[Tuple[str, str]]]:
-        status, headers, raw = http_request(self.content_url(book, path), timeout=self.timeout,
-                                            max_bytes=MAX_ARTICLE_BYTES, truncate=True)
+        url = self.content_url(book, path)
+        for _ in range(3):      # title lookups return redirect entries ("Snake bite" -> "Snakebite"): follow them
+            status, headers, raw = http_request(url, timeout=self.timeout, max_bytes=MAX_ARTICLE_BYTES, truncate=True)
+            location = next((v for k, v in headers.items() if k.lower() == "location"), "")
+            if status not in (301, 302, 303, 307, 308) or not location:
+                break
+            target = urllib.parse.urljoin(url, location)
+            if not target.startswith(f"{self.base}/content/"):     # stay inside this kiwix-serve
+                break
+            url = target
         if status != 200:
             raise ServiceError(f"kiwix-serve article answered HTTP {status}")
         ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
@@ -764,15 +896,25 @@ class DocIndex:
         tokens = [w.replace('"', "") for w in words if w.strip('"')][:16]
         if not tokens:
             return []
-        expression = " OR ".join(f'"{t}"' for t in tokens)
+        sql = ("SELECT hit.text, hit.page, docs.path, docs.title, docs.author, sources.kind, sources.source, "
+               "sources.book, sources.book_uuid, sources.book_title, hit.rowid FROM "
+               "(SELECT rowid, text, page, doc_id, bm25(passages, 1.0, 3.0) AS rank FROM passages "
+               "WHERE passages MATCH ? ORDER BY rank LIMIT ?) AS hit JOIN docs ON docs.id = hit.doc_id "
+               "JOIN sources ON sources.source = docs.source ORDER BY hit.rank")
         con = self.connect()
+        rows, seen = [], set()
         try:
-            rows = con.execute(
-                "SELECT hit.text, hit.page, docs.path, docs.title, docs.author, sources.kind, sources.source, "
-                "sources.book, sources.book_uuid, sources.book_title FROM "
-                "(SELECT text, page, doc_id, bm25(passages) AS rank FROM passages WHERE passages MATCH ? "
-                "ORDER BY rank LIMIT ?) AS hit JOIN docs ON docs.id = hit.doc_id "
-                "JOIN sources ON sources.source = docs.source ORDER BY hit.rank", (expression, limit)).fetchall()
+            # Passages with every word first (precise), then the best of the rest (any word): an OR query alone
+            # lets the commonest words ("treat", "stop") fill the list with off-topic pages.
+            expressions = [" ".join(f'"{t}"' for t in tokens)] if len(tokens) > 1 else []
+            expressions.append(" OR ".join(f'"{t}"' for t in tokens))
+            for expression in expressions:
+                for row in con.execute(sql, (expression, limit)).fetchall():
+                    if row[-1] not in seen and len(rows) < limit:
+                        seen.add(row[-1])
+                        rows.append(row[:-1])
+                if len(rows) >= limit // 2:
+                    break
         except sqlite3.Error as err:
             raise ServiceError(f"document index search failed: {err}") from None
         finally:
@@ -1272,6 +1414,34 @@ SYSTEM_PROMPT = (
     "reply exactly: " + NOT_COVERED)
 
 
+MODEL_PASSAGE_CHARS = 700      # of each source given to the model: the prompt is read at ~50 tokens/s on a small GPU
+
+
+def focus(text: str, qterms: set, limit: int = MODEL_PASSAGE_CHARS) -> str:
+    """The part of a passage that answers: the sentence sharing most words with the question, widened with its
+    neighbours up to `limit` characters. Shorter prompts are read much faster by a small local model."""
+    text = squash(text)
+    if len(text) <= limit:
+        return text
+    sentences = split_sentences(text) or [text]
+    best = max(range(len(sentences)), key=lambda i: (len(qterms & set(terms(sentences[i]))), -i))
+    lo = hi = best
+    size = len(sentences[best])
+    while True:
+        grew = False
+        for side in (hi + 1, lo - 1):
+            if 0 <= side < len(sentences) and side not in range(lo, hi + 1) and size + len(sentences[side]) + 1 <= limit:
+                size += len(sentences[side]) + 1
+                lo, hi = min(lo, side), max(hi, side)
+                grew = True
+        if not grew:
+            break
+    window = " ".join(sentences[lo:hi + 1])
+    if len(window) > limit:
+        window = window[:limit].rsplit(" ", 1)[0] + " …"
+    return ("… " if lo > 0 else "") + window + (" …" if hi < len(sentences) - 1 and not window.endswith("…") else "")
+
+
 def check_answer(answer: str, passages: List[Passage]) -> Tuple[List[dict], dict]:
     """Split a model answer into sentences and check each citation against the passage it names."""
     n = len(passages)
@@ -1344,17 +1514,86 @@ def judge_answer(sentences: List[dict], checks: dict) -> Tuple[str, str]:
     return "cited", ""
 
 
+# ---- what kind of text a passage is: instructions, reference prose, or narrative and chatter
+IMPERATIVE = frozenset("""add apply avoid boil bring call carry check clean close collect cool cover cut disinfect do don't
+dig drink dry elevate ensure filter find fill follow get give go hold keep know learn leave lie lift loosen make monitor
+move never open pack place plan position press prevent protect pull put raise remove repeat replace rest rinse seal
+secure seek send set soak start stay stop store strain support take tie treat try turn use wait wash watch wear wrap""".split())
+NARRATIVE = frozenset("i me my mine we our us he him his she her they them their".split())
+CHATTER = re.compile(r"(\b(asked|answered|edited|modified)\s+\w{3}\s+\d{1,2}\s*'\d\d|'\d\d at \d\d:\d\d|\bupvote|\bdownvote|"
+                     r"\bthis question\b|\bthis answer\b|\bduplicate\b|\bstack exchange\b|\bhighest voted\b|"
+                     r"\bviewed [\d,.]+[k]? times\b|^\s*\d+\s+votes?\b)", re.I)
+
+
+def text_kind(text: str) -> Tuple[float, float]:
+    """(share of sentences that instruct, density of narrative pronouns) for a passage."""
+    sentences = [s for s in split_sentences(text.replace("\n", " ")) if len(s) > 15] or [text]
+    starts = 0
+    for s in sentences:
+        first = re.match(r"[\W\d]*([A-Za-z']+)", s)
+        if first and first.group(1).lower() in IMPERATIVE:
+            starts += 1
+    words = WORD.findall(text.lower())
+    narrative = (sum(1 for w in words if w in NARRATIVE) + 2 * len(re.findall(r'["“”]', text))) / (len(words) or 1)
+    return starts / len(sentences), narrative
+
+
+def source_prior(p: "Passage") -> float:
+    """How much to trust a passage's kind of source when ranking. Reference manuals, health and emergency
+    agencies and encyclopedias rank as they are; forum threads, general-interest pages and storytelling are
+    nudged down so a field question is answered from instructions first."""
+    book = str(p.ref.get("book", "")).lower()
+    prior = 1.0
+    if "stackexchange" in book or p.source.endswith("Q&A"):
+        prior *= 0.82
+    elif book.startswith("wikipedia_en_top") or book.startswith("theworldfactbook"):
+        prior *= 0.9
+    instructs, narrative = text_kind(p.text)
+    prior *= 1.0 + 0.15 * min(1.0, instructs * 2.5)
+    prior *= 1.0 - 0.25 * min(1.0, narrative / 0.06)
+    if CHATTER.search(p.text):
+        prior *= 0.85
+    return prior
+
+
+def passage_key(text: str) -> str:
+    """Identity of a passage regardless of spacing or punctuation: the same PDF page or web page often sits
+    in two ZIMs (a library and its sub-collection)."""
+    return re.sub(r"[^0-9a-z]+", "", text.lower())[:240]
+
+
+def quotable(sentence: str) -> bool:
+    """A sentence worth quoting on its own: not a question, not forum chatter or a vote count, long enough."""
+    s = sentence.strip()
+    if not 40 <= len(s) <= 420 or s.endswith("?") or CHATTER.search(s):
+        return False
+    if len(WORD.findall(s)) < 7 or re.match(r"\d+\s+[A-Z]", s):      # "38 I'm from…": a vote count
+        return False
+    return True
+
+
 def extractive_answer(question: str, passages: List[Passage], limit: int = 3) -> List[dict]:
-    qt = set(terms(question))
-    out = []
+    qt = set(terms(" ".join(content_words(question)))) or set(terms(question))
+    out, said = [], set()
     for i, p in enumerate(passages[:limit], 1):
-        candidates = [s for s in split_sentences(p.text.replace("\n", " ")) if 25 <= len(s) <= 600] or \
-            [p.text[:400].rsplit(" ", 1)[0] + "…"]
-        best = max(candidates, key=lambda s: (len(qt & set(terms(s))), -abs(len(s) - 200)))
+        candidates = [s for s in split_sentences(p.text.replace("\n", " ")) if quotable(s)] or \
+            [s for s in split_sentences(p.text.replace("\n", " "))
+             if 25 <= len(s) <= 600 and not s.endswith("?") and not CHATTER.search(s)]
+        if not candidates:
+            continue
+        def rank(s):
+            first = re.match(r"[\W\d]*([A-Za-z']+)", s)
+            imperative = 1 if first and first.group(1).lower() in IMPERATIVE else 0
+            whole = 1 if s[:1].isupper() or s[:1].isdigit() else 0     # starts a sentence, not mid-way
+            return (len(qt & set(terms(s))) + imperative + whole, -abs(len(s) - 180))
+        best = max(candidates, key=rank)
         # Beyond the top passage, quote only sentences that share at least two of the question's words (one
         # for one-word questions): a lower-ranked passage's best sentence is otherwise often off-topic.
         if out and len(qt & set(terms(best))) < min(2, len(qt)):
             continue
+        if passage_key(best) in said:
+            continue
+        said.add(passage_key(best))
         out.append({"text": squash(best), "refs": [i], "support": 1.0, "flags": ["verbatim"]})
     return out
 
@@ -1365,6 +1604,8 @@ def extractive_answer(question: str, passages: List[Passage], limit: int = 3) ->
 RELEVANCE_FLOOR = 0.45
 RELEVANCE_FLOOR_KEYWORDS = 0.2
 RETRIEVAL_TTL = 300.0      # the quoted answer and the model answer that follows it share one retrieval
+EMBED_POOL = 14            # candidates re-ranked with embeddings (each one costs GPU/CPU time per question)
+EMBED_CHARS = 700          # of each candidate: enough for meaning, short enough to embed fast
 RETRIEVAL_CACHE_SIZE = 32
 
 
@@ -1482,6 +1723,8 @@ class Library:
         text_by_heading: Dict[str, List[str]] = {}
         order: List[str] = []
         for heading, text in blocks:
+            if len(text) < 60 and (CHATTER.search(text) or re.fullmatch(r"(?:Asked|Active|Viewed|Modified)\b.*|[\d,.\skKm]+(?:times)?", text)):
+                continue
             if heading not in text_by_heading:
                 order.append(heading)
                 text_by_heading[heading] = []
@@ -1499,10 +1742,12 @@ class Library:
         for p in out:
             if p.heading == lead:
                 p.boost = 1.25      # an article's lead section summarises it
+            if hit.get("title_match"):
+                p.boost *= 1.35     # the article is named for what was asked about
         bm25_rank(list(qterms), out)
         return sorted(out, key=lambda p: -p.score)[:6]
 
-    def retrieve(self, question: str, k: int = 6, *, max_articles: int = 4) -> Tuple[List[Passage], dict]:
+    def retrieve(self, question: str, k: int = 6, *, max_articles: int = 5) -> Tuple[List[Passage], dict]:
         started = time.monotonic()
         words = content_words(question)
         qterms = set(terms(" ".join(words)))
@@ -1527,15 +1772,20 @@ class Library:
             except ServiceError as err:
                 diag["errors"].append(str(err))
         try:
-            hits = self.kiwix.search(words, limit=10)
+            hits = self.kiwix.search(words, limit=16)
             diag["kiwix_hits"] = len(hits)
             hits.sort(key=lambda h: -h["rank"])
+            titled = self.kiwix.titles(topic_phrases(question))
+            diag["title_hits"] = [h["title"] for h in titled]
+            hits = titled + hits
             top, seen = [], set()
             for h in hits:
                 key = (h["book"], h["path"])
-                if key not in seen:
-                    seen.add(key)
-                    top.append(h)
+                same_title = (h["book"].split("_20")[0], str(h.get("title", "")).strip().lower())
+                if key in seen or same_title in seen or not useful_hit(h):
+                    continue
+                seen.update((key, same_title))
+                top.append(h)
                 if len(top) >= max_articles:
                     break
             with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -1551,9 +1801,17 @@ class Library:
         except ServiceError as err:
             diag["errors"].append(str(err))
         bm25_rank(list(qterms), candidates)
-        candidates = [p for p in candidates if p.score > 0]
-        candidates.sort(key=lambda p: -p.score)
-        pool = candidates[:24]
+        unique: Dict[str, Passage] = {}
+        for p in candidates:
+            if p.score <= 0:
+                continue
+            p.score *= source_prior(p)
+            key = passage_key(p.text)
+            if key not in unique or p.score > unique[key].score:
+                unique[key] = p
+        diag["duplicates"] = sum(1 for p in candidates if p.score > 0) - len(unique)
+        candidates = sorted(unique.values(), key=lambda p: -p.score)
+        pool = candidates[:EMBED_POOL]
         embed = None
         if pool:
             try:
@@ -1562,10 +1820,13 @@ class Library:
                 embed = None
         if embed and pool:
             try:
-                vectors = self.ollama.embed(embed, [question] + [f"{p.title}. {p.text[:1500]}" for p in pool])
+                vectors = self.ollama.embed(embed, [f"search_query: {question}"] +
+                                            [f"search_document: {p.title}. {p.text[:EMBED_CHARS]}" for p in pool])
                 top_score = max(p.score for p in pool) or 1.0
                 for p, vec in zip(pool, vectors[1:]):
-                    p.score = 0.6 * (p.score / top_score) + 0.4 * max(0.0, cosine(vectors[0], vec))
+                    # semantic match decides; keywords and the source prior keep it honest
+                    p.score = (0.45 * (p.score / top_score) + 0.55 * max(0.0, cosine(vectors[0], vec))) * \
+                        max(0.6, min(1.25, source_prior(p)))
                 pool.sort(key=lambda p: -p.score)
                 diag["embedding"] = embed
             except ServiceError as err:
@@ -1671,7 +1932,8 @@ class Library:
                 think = env_think("BLACKBOX_OLLAMA_THINK")
                 timeout = self.answer_timeout or env_int(
                     "BLACKBOX_OLLAMA_TIMEOUT", env_int("BLACKBOX_ANSWER_TIMEOUT", 600, 10, 7200), 10, 7200)
-                context = "\n\n".join(f"[{i}] {p.label()}\n{p.text}" for i, p in enumerate(passages, 1))
+                qterms = set(terms(" ".join(content_words(question))))
+                context = "\n\n".join(f"[{i}] {p.label()}\n{focus(p.text, qterms)}" for i, p in enumerate(passages, 1))
                 if progress is not None:
                     progress({"phase": "loading", "model": chat})
                 try:
