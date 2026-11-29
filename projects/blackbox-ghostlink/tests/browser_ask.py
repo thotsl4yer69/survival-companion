@@ -68,7 +68,7 @@ def main() -> int:
             page.goto(base, wait_until="networkidle")
             page.fill("#token-field", TOKEN)
             page.click("#auth-form button")
-            page.wait_for_selector("#m-service:text-is('ONLINE')")
+            page.wait_for_selector("#m-service:text-is('Online')")
             page.click('[data-tab="knowledge"]')
             page.wait_for_selector("#library-list .statusrow")
             card = page.inner_text("#library-list")
@@ -83,7 +83,7 @@ def main() -> int:
             page.fill('#knowledge-form input[name="question"]', question)
             page.click("#ask-btn")
             # phase 1: the quoted answer and a progress strip, within seconds
-            page.wait_for_selector(".answer h4:has-text('QUOTED FROM THE LIBRARY')", timeout=30_000)
+            page.wait_for_selector(".answer h4:has-text('Quoted from the library')", timeout=30_000)
             page.wait_for_selector("#ask-progress:has-text('Writing a fuller answer')", timeout=10_000)
             page.wait_for_selector("#ask-btn:text-is('Ask')", timeout=10_000)
             print("quoted first:", page.inner_text(".answer p")[:160].replace("\n", " "))
@@ -92,10 +92,10 @@ def main() -> int:
                 # cancel keeps the quoted answer; retry writes the model answer
                 page.click("#ask-cancel")
                 page.wait_for_selector("#ask-progress:has-text('Model answer cancelled')", timeout=5_000)
-                assert "QUOTED" in page.inner_text(".answer h4")
+                assert "Quoted from the library" in page.inner_text(".answer h4")
                 page.click("#ask-retry")
             # phase 2: the model's answer replaces the quoted one
-            page.wait_for_selector(".answer h4:has-text('LOCAL MODEL')", timeout=600_000)
+            page.wait_for_selector(".answer h4:has-text('Answer written by')", timeout=600_000)
             assert not page.locator("#ask-progress").count(), "progress strip should go once the answer is in"
             heading = page.inner_text(".answer h4")
             cited = {int(c) for c in page.eval_on_selector_all(".answer .cite", "els => els.map(e => e.dataset.cite)")}

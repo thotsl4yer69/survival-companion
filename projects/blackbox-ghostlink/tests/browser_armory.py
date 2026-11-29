@@ -63,7 +63,7 @@ def main() -> int:
             page.goto(base, wait_until="networkidle")
             page.fill("#token-field", TOKEN)
             page.click("#auth-form button")
-            page.wait_for_selector("#m-service:text-is('ONLINE')")
+            page.wait_for_selector("#m-service:text-is('Online')")
             page.click('[data-tab="armory"]')
             page.wait_for_selector('.partcard[data-part="hose-barb-coupler"] img')
             images = page.locator(".partcard img")

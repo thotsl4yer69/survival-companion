@@ -30,12 +30,14 @@ ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import library  # noqa: E402  (FIELD-KNOWLEDGE: Vault retrieval, cited answers, signed source links)
+import guides  # noqa: E402  (GUIDES: the library by topic, every document A to Z)
 from armory import build as armory  # noqa: E402  (ARMORY: parametric survival prints)
 
 VERSION = "0.5.1"
 VENDOR = ROOT / "vendor"
 VENDOR_TYPES = {".mjs": "application/javascript", ".js": "application/javascript", ".css": "text/css",
-                ".pbf": "application/x-protobuf", ".png": "image/png", ".json": "application/json"}
+                ".pbf": "application/x-protobuf", ".png": "image/png", ".json": "application/json",
+                ".woff2": "font/woff2", ".txt": "text/plain"}
 GLYPH_RANGE = re.compile(r"/vendor/fonts/[A-Za-z0-9 ]{1,60}/\d{1,5}-\d{1,5}\.pbf")
 LIBRARY_LINK = re.compile(r"/library/(c|d)/(\d{1,12})/([A-Za-z0-9_-]{22})/(.*)")
 RANGE = re.compile(r"bytes=(\d*)-(\d*)")
@@ -467,6 +469,7 @@ class Blackbox:
         self.links = library.LinkSigner(key)
         self.armory_slot = threading.BoundedSemaphore(1)
         self.answers = library.AskJobs(self.library)
+        self.guides = guides.Guides(self.library, self.link_for)
         self._armory_build = {"state": "idle"}
         self._armory_build_lock = threading.Lock()
 
@@ -1068,6 +1071,22 @@ def handler_factory():
                 if path=="/api/library/status":return self._send(200,app.library_status())
                 if path=="/api/armory":return self._send(200,app.armory_catalog())
                 if path=="/api/armory/build":return self._send(200,app.armory_build_state())
+                if path=="/api/guides":return self._send(200,app.guides.topics())
+                topic=re.fullmatch(r"/api/guides/([a-z-]{2,30})",path)
+                if topic:
+                    try:
+                        return self._send(200,app.guides.topic(topic.group(1)))
+                    except KeyError:
+                        return self._send(404,{"error":"No such topic"})
+                if path=="/api/documents":
+                    qs=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    def one(name,default=""):
+                        return (qs.get(name) or [default])[0][:200]
+                    try:
+                        offset=int(one("offset","0") or 0)
+                    except ValueError:
+                        raise ValueError("offset must be a number")
+                    return self._send(200,app.guides.documents(one("q"),one("source"),offset,50))
                 job=re.fullmatch(r"/api/ask/jobs/([A-Za-z0-9_-]{8,24})",path)
                 if job:
                     view=app.answers.get(job.group(1))

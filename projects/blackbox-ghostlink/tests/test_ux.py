@@ -568,3 +568,85 @@ class ArmoryBuildApiTests(AppCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class GuidesTests(AppCase):
+    def test_topics_count_documents_from_the_index(self):
+        code, r = self.call("/api/guides")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["index"])
+        topics = {t["id"]: t for t in r["topics"]}
+        self.assertGreaterEqual(len(topics), 12)
+        self.assertEqual(topics["water"]["documents"], 1)        # the Giardia manual mentions boiling water
+        self.assertEqual(topics["power"]["documents"], 1)        # the generator manual
+        self.assertEqual(topics["knots"]["documents"], 0)
+
+    def test_topic_lists_documents_with_working_links_and_starter_questions(self):
+        code, g = self.call("/api/guides/water")
+        self.assertEqual(code, 200, g)
+        self.assertEqual([d["title"] for d in g["documents"]], ["Giardia field manual"])
+        self.assertTrue(g["documents"][0]["url"].startswith("/library/"))
+        self.assertGreaterEqual(len(g["questions"]), 2)
+        self.assertEqual(g["notes"], [])
+        import urllib.request
+        with OPENER.open(urllib.request.Request(self.base + g["documents"][0]["url"]), timeout=10) as resp:
+            self.assertEqual(resp.status, 200)                    # the signed link opens the PDF in the ZIM
+        self.assertEqual(self.call("/api/guides/nope")[0], 404)
+        self.assertEqual(self.call("/api/guides/water", token=False)[0], 401)
+
+    def test_every_document_a_to_z_with_filters(self):
+        code, r = self.call("/api/documents")
+        self.assertEqual((code, r["total"]), (200, 2))
+        self.assertEqual([d["title"] for d in r["items"]], ["Generator manual", "Giardia field manual"])
+        self.assertEqual({s["title"] for s in r["sources"]}, {"Survival Wiki", "Vault documents"})
+        self.assertEqual(self.call("/api/documents?q=giardia")[1]["total"], 1)
+        self.assertEqual(self.call("/api/documents?q=EPA")[1]["total"], 1)          # author matches too
+        self.assertEqual(self.call("/api/documents?q=100%25_x")[1]["total"], 0)      # LIKE wildcards are literal
+        self.assertEqual(self.call("/api/documents?source=docs/generator.pdf")[1]["total"], 1)
+        self.assertEqual(self.call("/api/documents?offset=1")[1]["items"][0]["title"], "Giardia field manual")
+        self.assertEqual(self.call("/api/documents?offset=x")[0], 400)
+
+    def test_without_a_vault(self):
+        self.host.library.vault = None
+        self.host.library.docs = library.DocIndex(None)
+        self.assertFalse(self.call("/api/guides")[1]["index"])
+        self.assertEqual(self.call("/api/documents")[1], {"total": 0, "items": [], "sources": [], "index": False})
+        g = self.call("/api/guides/first-aid")[1]
+        self.assertEqual(g["documents"], [])
+        self.assertTrue(any("not built" in n for n in g["notes"]))
+
+
+class GuideHelpersTests(unittest.TestCase):
+    def test_titles_read_as_titles(self):
+        import guides
+        self.assertEqual(guides.nice_title("the-ten-bushcraft-books"), "The ten bushcraft books")
+        self.assertEqual(guides.nice_title("Acrobat Distiller, Job 24", "cd3wd/solar/PV_battery_charging.pdf"),
+                         "PV battery charging")
+        self.assertEqual(guides.nice_title("Where there is no Doctor", "x.pdf"), "Where there is no Doctor")
+        self.assertEqual(guides.nice_title("", ""), "Untitled")
+
+    def test_same_document_in_two_collections_is_listed_once(self):
+        import guides
+        docs = [{"title": "Handbook of Knots and Splices", "pages": 152, "source": "A Library of Knots"},
+                {"title": "Handbook of Knots Splices", "pages": 152, "source": "Post Disaster Resource Library"},
+                {"title": "Handbook of Knots and Splices", "pages": 80, "source": "Other"}]
+        out = guides.dedupe(docs)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(out[0]["also_in"], ["Post Disaster Resource Library"])
+
+    def test_listable(self):
+        import guides
+        self.assertTrue(guides.listable({"title": "Survival Water Purification"}))
+        self.assertFalse(guides.listable({"title": "G39FAE"}))
+        self.assertFalse(guides.listable({"title": "PREPÁRESE PARA UN TORNADO"}))
+
+    def test_topic_queries_are_valid_fts5(self):
+        import guides
+        import sqlite3
+        con = sqlite3.connect(":memory:")
+        con.execute("CREATE VIRTUAL TABLE passages USING fts5(text, title, doc_id UNINDEXED, page UNINDEXED, "
+                    "tokenize='porter unicode61 remove_diacritics 2')")
+        for t in guides.TOPICS:
+            for q in (t["query"], "title : (" + t["query"] + ")"):
+                con.execute("SELECT COUNT(*) FROM passages WHERE passages MATCH ?", (q,)).fetchone()
+        con.close()

@@ -46,7 +46,7 @@ def main():
                 assert page.locator('#auth-gate').is_visible()
                 page.fill('#token-field','browser-e2e-token-long-123456789')
                 page.click('#auth-form button')
-                page.wait_for_selector("#m-service:text-is('ONLINE')")
+                page.wait_for_selector("#m-service:text-is('Online')")
                 assert not page.locator('#auth-gate').is_visible()
                 page.click('[data-tab="supplies"]')
                 page.fill('#supply-form input[name="name"]','QA actual value')
@@ -69,7 +69,7 @@ def main():
                 phone.goto(f'http://127.0.0.1:{port}',wait_until='networkidle')
                 phone.fill('#token-field','browser-e2e-token-long-123456789')
                 phone.click('#auth-form button')
-                phone.wait_for_selector("#m-service:text-is('ONLINE')")
+                phone.wait_for_selector("#m-service:text-is('Online')")
                 phone.screenshot(path=str(Path(td)/'dashboard_mobile_preview.png'),full_page=True)
                 assert not errors, errors
                 print('Browser smoke PASS: authentication, inventory, knowledge, lock, desktop/mobile, no JS errors')

@@ -26,7 +26,7 @@ async function api(path, method='GET', payload=null) {
   if(payload!==null) options.body = JSON.stringify(payload);
   let response;
   try { response = await fetch('/api/' + path, options); }
-  catch (error) { $('#api-state').textContent='DISCONNECTED'; throw Error('Local service unreachable: ' + error.message); }
+  catch (error) { $('#api-state').textContent='Not connected'; $('#api-state').className='chip error'; throw Error('The BLACKBOX server on this machine is not answering: ' + error.message); }
   if(response.status===401) { try { await response.text(); } catch {} $('#auth-gate').hidden=false; throw Error('Access token required or rejected'); }
   let data;
   try { data=await response.json(); }
@@ -85,28 +85,31 @@ function record(title,body,meta='',buttons=''){
 function button(label,action,id,extra='') {return `<button class="btn slim" data-action="${clean(action)}" data-id="${Number(id)}" ${extra}>${clean(label)}</button>`;}
 function renderStatus(){
   const s=state.status;if(!s)return;
-  $('#m-service').textContent='ONLINE';
-  $('#m-radio').textContent=s.radio.state.replace(/-/g,' ').toUpperCase();
-  $('#m-radio-caption').textContent=s.radio.enabled ? 'Physical link and delivery unverified' : 'Optional serial bridge disabled';
+  const radioWords={'disabled':'Off','serial-connected-not-range-tested':'Connected','not-connected':'Not connected'};
+  const radioWord=radioWords[s.radio.state]||s.radio.state.replace(/-/g,' ').replace(/^./,c=>c.toUpperCase());
+  $('#m-service').textContent='Online';
+  $('#m-radio').textContent=radioWord;
+  $('#m-radio-caption').textContent=s.radio.enabled ? 'Range and delivery not tested' : 'Radio bridge switched off';
   $('#m-supplies').textContent=s.inventory.items;
   $('#m-low').textContent=s.inventory.below_minimum+' below minimum';
   $('#m-queued').textContent=s.pending_radio_messages;
   $('#m-review').textContent=s.messages_needing_manual_review+' need manual review';
-  $('#radio-mini').textContent='RADIO: '+s.radio.state.toUpperCase();
-  $('#radio-state').textContent='RADIO: '+s.radio.state.toUpperCase();
+  $('#radio-mini').textContent='Radio '+radioWord.toLowerCase();
+  $('#radio-state').textContent='Radio '+radioWord.toLowerCase();
   $('#radio-state').className='chip '+(s.radio.state==='serial-connected-not-range-tested'?'warn':'error');
-  $('#api-state').textContent='LOCAL ONLINE';
+  $('#api-state').textContent='Running offline';
+  $('#api-state').className='chip';
   $('#version-label').textContent='v'+s.version;
-  $('#footerclock').textContent='Uptime: '+Math.floor(s.uptime_seconds/60)+' min';
+  $('#footerclock').textContent='Up '+Math.floor(s.uptime_seconds/60)+' min';
   $('#components').innerHTML=[
-    ['Inventory database',s.database==='online'?'LOCAL ONLINE':'ERROR',s.database==='online'?'good':'bad'],
-    ['Knowledge search',s.assistant.search_available?'AVAILABLE':'UNAVAILABLE',s.assistant.search_available?'good':'bad'],
-    ['LoRa / Meshtastic',s.radio.state.replace(/-/g,' '),s.radio.state==='serial-connected-not-range-tested'?'warn':'bad'],
-    ['Home Assistant',s.home_assistant.configured?'CONFIGURED; NOT TESTED':'NOT CONFIGURED',s.home_assistant.configured?'warn':''],
-    ['Offline library',s.library&&s.library.zims?s.library.zims+' ZIM · '+s.library.documents+' DOCS':'NO ZIM SERVED',s.library&&s.library.zims?'good':'warn'],
-    ['Offline local AI',s.library&&s.library.chat_model?s.library.chat_model.toUpperCase():(s.assistant.local_model_configured?'MODEL CONFIGURED; NOT TESTED':'SEARCH ONLY'),s.library&&s.library.chat_model?'good':''],
-    ['Geographical basemap',s.maps.mbtiles_configured?'LOCAL FILE CONFIGURED':'NOT LOADED',''],
-    ['GPS receiver',s.maps.gps_receiver_connected?'CONNECTED':'NOT CONNECTED',''],
+    ['Records database',s.database==='online'?'Working':'Error',s.database==='online'?'good':'bad'],
+    ['Library search',s.assistant.search_available?'Working':'Not available',s.assistant.search_available?'good':'bad'],
+    ['Offline library',s.library&&s.library.zims?`${s.library.zims} ZIM files, ${Number(s.library.documents).toLocaleString()} documents`:'No ZIM files served',s.library&&s.library.zims?'good':'warn'],
+    ['Local AI',s.library&&s.library.chat_model?s.library.chat_model:(s.assistant.local_model_configured?'Set up, not tested':'Search only'),s.library&&s.library.chat_model?'good':''],
+    ['LoRa radio (Meshtastic)',radioWord,s.radio.state==='serial-connected-not-range-tested'?'warn':''],
+    ['Home Assistant',s.home_assistant.configured?'Set up, not tested':'Not set up',s.home_assistant.configured?'warn':''],
+    ['Raster basemap',s.maps.mbtiles_configured?'File set up':'Not loaded',''],
+    ['GPS receiver',s.maps.gps_receiver_connected?'Connected':'Not connected',''],
   ].map(([name,value,c])=>`<div class="statusrow"><b>${clean(name)}</b><span class="${c}">${clean(value)}</span></div>`).join('');
   $('#system-status').textContent=JSON.stringify(s,null,2);
 }
@@ -119,10 +122,10 @@ function renderAttention(){
   const items=[],s=state.status,lib=state.library;
   const plural=(n,w)=>`${n} ${w}${n===1?'':'s'}`;
   for(const x of state.supplies){
-    if(Number(x.quantity)<Number(x.minimum))items.push(['warn',`${x.name} is below its minimum`,`${x.quantity} ${x.unit} on hand, minimum ${x.minimum}`,'supplies','Stockpile']);
+    if(Number(x.quantity)<Number(x.minimum))items.push(['warn',x.name,`Below minimum: ${x.quantity} ${x.unit} on hand, minimum ${x.minimum} ${x.unit}`,'supplies','Stockpile']);
     const d=x.expiry?daysUntil(x.expiry):null;
-    if(d!==null&&d<0)items.push(['bad',`${x.name} has expired`,`Expiry ${x.expiry}, ${plural(-d,'day')} ago`,'supplies','Stockpile']);
-    else if(d!==null&&d<=30)items.push(['warn',`${x.name} expires ${d===0?'today':'in '+plural(d,'day')}`,`Expiry ${x.expiry}`,'supplies','Stockpile']);
+    if(d!==null&&d<0)items.push(['bad',x.name,`Expired ${plural(-d,'day')} ago (${x.expiry})`,'supplies','Stockpile']);
+    else if(d!==null&&d<=30)items.push(['warn',x.name,`${d===0?'Expires today':'Expires in '+plural(d,'day')} (${x.expiry})`,'supplies','Stockpile']);
   }
   const review=state.messages.filter(m=>m.direction==='outgoing'&&REVIEW_STATES.includes(m.status));
   if(review.length)items.push(['warn',`${plural(review.length,'message')} to review before resending`,'The radio outcome is failed or unknown','messages','GHOSTLINK']);
@@ -139,10 +142,15 @@ function renderAttention(){
     else if(!o.chat_model)items.push(['warn','No answer model installed','Answers will be quoted passages only','knowledge','Library']);
   }
   items.sort((a,b)=>(a[0]==='bad'?0:1)-(b[0]==='bad'?0:1));
-  $('#attention-count').textContent=items.length?plural(items.length,'item'):(s?'All clear':'Checking…');
-  $('#attention-list').innerHTML=items.length?items.map(([c,title,detail,tab,label])=>
-    `<li class="att ${c}"><div><b>${clean(title)}</b><small>${clean(detail)}</small></div><button class="btn slim" type="button" data-goto="${clean(tab)}">${clean(label)}</button></li>`).join(''):
-    `<li class="att good"><div><b>All clear</b><small>Nothing below minimum or expiring in the next 30 days, no messages waiting for review${lib?', library services running':''}.</small></div></li>`;
+  const acts=items.filter(i=>i[0]==='bad').length,watches=items.length-acts;
+  const level=!s?'checking':acts?'act':watches?'watch':'ok';
+  $('#readiness').dataset.level=level;
+  $('#readiness-word').textContent={checking:'Checking',act:'Act now',watch:'Check soon',ok:'All clear'}[level];
+  $('#attention-count').textContent=!s?'Looking at supplies, messages and services…':
+    level==='ok'?`Nothing below minimum or expiring in the next 30 days, no messages waiting for review${lib?', and the library is running':''}.`:
+    [acts?plural(acts,'thing')+' to deal with now':'',watches?plural(watches,'thing')+' to check soon':''].filter(Boolean).join(', ')+'.';
+  $('#attention-list').innerHTML=items.map(([c,title,detail,tab,label])=>
+    `<li class="att ${c}"><div><b>${clean(title)}</b><small>${clean(detail)}</small></div><button class="btn slim" type="button" data-goto="${clean(tab)}">${clean(label)}</button></li>`).join('');
 }
 function renderRecent(){
   const notes=state.notes.slice(0,3),points=state.waypoints.slice(0,3);
@@ -160,10 +168,10 @@ function renderSupplies(){
   $('#supply-list').innerHTML=items.length?items.map(x=>{
     const low=Number(x.quantity)<Number(x.minimum), ex=x.expiry ? 'Expires '+x.expiry : 'No expiry recorded';
     const control=`<label class="muted caption">Update quantity <input aria-label="Quantity for ${clean(x.name)}" data-quantity="${x.id}" type="number" min="0" step="any" value="${x.quantity}" class="qtyinput"></label>`;
-    return record(x.name,`${x.quantity} ${x.unit} · minimum ${x.minimum}\n${ex}${x.notes?'\n'+x.notes:''}`,
-      low?tag('BELOW MINIMUM','low'):tag('Stored'),
+    return record(x.name,`${x.quantity} ${x.unit} on hand, minimum ${x.minimum}\n${ex}${x.notes?'\n'+x.notes:''}`,
+      low?tag('Below minimum','low'):tag('Stored'),
       control+button('Save quantity','save-quantity',x.id)+button('Delete','delete-supplies',x.id));
-  }).join(''):empty('No inventory recorded. Add verified actual supplies.');
+  }).join(''):empty('Nothing recorded yet. Add what you actually have on hand: water, food, fuel, batteries, medicines.');
 }
 function renderMessages(){
   $('#message-summary').textContent=state.messages.length+' recent messages';
@@ -185,13 +193,14 @@ const FLAG_TEXT={'weak-support':'Weak match with the cited source','uncited':'No
 function flagText(f){return f.startsWith('number-not-in-source:')?'Number not found in the cited source: '+f.split(':')[1]:(FLAG_TEXT[f]||f);}
 function citeLinks(refs){return (refs||[]).map(r=>`<a class="cite" href="#src-${Number(r)}" data-cite="${Number(r)}" aria-label="Source ${Number(r)}">${Number(r)}</a>`).join('');}
 function sourceItem(s){
-  const where=[s.source,s.heading&&s.heading!==s.title?s.heading:'',s.page?'page '+s.page:''].filter(Boolean).join(' · ');
+  const where=[s.source,s.heading&&s.heading!==s.title?s.heading:'',s.page?'page '+s.page:''].filter(Boolean).join(', ');
   const open=s.url?`<a class="btn slim" href="${clean(s.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:(s.ref&&s.ref.kind==='local'?`<button class="btn slim" type="button" data-doc="${clean(s.ref.slug)}">Read note</button>`:'');
   const text=String(s.text||''),cut=text.length>900;
   return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small><div class="md">${md(cut?text.slice(0,900).replace(/\s+\S*$/,'')+' …':text)}</div><div class="actions">${open}</div></li>`;
 }
 function showAnswer(data,opts={}){
-  const heads={model:'ANSWER · LOCAL MODEL'+(data.model?' ('+data.model+')':'')+(data.fully_cited?' · EVERY SENTENCE CITED':' · PARTLY CITED: CHECK MARKED LINES'),extractive:'QUOTED FROM THE LIBRARY · BEST MATCHING PASSAGES',none:'NOT IN THE LIBRARY'};
+  const heads={model:`Answer written by <span class="model">${clean(data.model||'the local model')}</span>${data.fully_cited?', every sentence cited':'; check the marked lines against their sources'}`,
+    extractive:'Quoted from the library: the closest matching lines',none:'Not in the library'};
   const sentences=(data.sentences||[]).map(s=>{
     const flags=(s.flags||[]).filter(f=>f!=='verbatim');
     const marks=flags.map(f=>`<span class="flagtag">${clean(flagText(f))}</span>`).join('');
@@ -199,17 +208,74 @@ function showAnswer(data,opts={}){
   });
   const body=data.mode==='extractive'?sentences.map(x=>`<p>${x}</p>`).join(''):`<p>${sentences.join(' ')||clean(data.answer)}</p>`;
   const r=data.retrieval||{},g=data.generation||{};
-  const meta=[`${(data.sources||[]).length} source(s)`,`search ${r.ms??'—'} ms`].concat(g.ms?[`model ${fmtDuration(g.ms)}`]:[]).concat(r.embedding?['ranked with '+r.embedding]:[]);
+  const n=(data.sources||[]).length;
+  const took=ms=>Number(ms)<1000?`${Math.max(1,Math.round(Number(ms)||0))} ms`:fmtDuration(ms);
+  const meta=[`${n} source${n===1?'':'s'}`,`searched in ${took(r.ms)}`].concat(g.ms?[`written in ${took(g.ms)}`]:[]);
   const notes=(data.notes||[]).filter(n=>!/^Extractive answer/.test(n)).map(n=>`<div class="note">${clean(n)}</div>`).join('');
   const cited=new Set((data.sentences||[]).flatMap(s=>s.refs||[]).map(Number));
   const all=data.sources||[],top=all.filter(s=>cited.has(Number(s.n)));
   const primary=top.length?top:all,extra=top.length?all.filter(s=>!cited.has(Number(s.n))):[];
-  let html=`<div class="answer"><h4>${clean(heads[data.mode]||'ANSWER')}</h4>${body}${notes}<div class="meta">${clean(meta.join(' · '))}</div></div>`;
+  let html=`<div class="answer"><h4>${heads[data.mode]||'Answer'}</h4>${body}${notes}<div class="meta">${clean(meta.join(', '))}</div></div>`;
   if(opts.progress)html+='<div id="ask-progress" class="askprogress" role="status" aria-live="polite"></div>';
   if(primary.length)html+=`<ol class="sources">${primary.map(sourceItem).join('')}</ol>`;
   if(extra.length)html+=`<details class="moresrc"><summary>${extra.length} more passage${extra.length===1?'':'s'} searched, not cited</summary><ol class="sources">${extra.map(sourceItem).join('')}</ol></details>`;
   $('#knowledge-results').innerHTML=html+`<p class="muted micro">${clean(data.warning||'')}</p>`;
 }
+// ---- Guides: the library by topic, and every document A to Z
+const guides={topics:null,open:null,docs:{q:'',source:'',offset:0,total:0,loading:false},loadedSources:false};
+async function loadGuides(){
+  if(!guides.topics){
+    $('#guide-topics').innerHTML=empty('Loading topics…');
+    try{guides.topics=await api('guides');}catch(err){$('#guide-topics').innerHTML=empty(err.message);return;}
+  }
+  renderTopics();
+  if(!guides.docs.total&&!guides.docs.loading)loadDocs(true);
+}
+function renderTopics(){
+  const t=guides.topics;if(!t)return;
+  $('#guide-topics').innerHTML=t.topics.map(x=>`<button class="topic${guides.open===x.id?' active':''}" type="button" data-topic="${clean(x.id)}"><strong>${clean(x.title)}</strong><span>${clean(x.blurb)}</span>${t.index?`<small>${x.documents?`${Number(x.documents).toLocaleString()} document${x.documents===1?'':'s'} on this Vault`:'Nothing on this Vault yet'}</small>`:''}</button>`).join('');
+}
+async function openTopic(id){
+  guides.open=id;renderTopics();
+  const box=$('#guide-topic');box.hidden=false;box.innerHTML=empty('Finding the best sources on this Vault…');
+  box.scrollIntoView({behavior:'smooth',block:'start'});
+  let g;
+  try{g=await api('guides/'+encodeURIComponent(id));}catch(err){box.innerHTML=empty(err.message);return;}
+  if(guides.open!==id)return;
+  const link=(url,title)=>url?`<a href="${clean(url)}" target="_blank" rel="noopener noreferrer">${clean(title)}</a>`:`<span>${clean(title)}</span>`;
+  const articles=g.articles.length?`<ul class="reflist">${g.articles.map(a=>`<li>${link(a.url,a.title)}<small>${clean(a.source)}</small></li>`).join('')}</ul>`:'<p class="muted">None of the reference articles for this topic are on this Vault.</p>';
+  const docs=g.documents.length?`<ul class="reflist">${g.documents.map(d=>`<li>${link(d.url,d.title)}<small>${clean(d.source)}${d.pages?`, ${d.pages} pages`:''}${d.also_in&&d.also_in.length?`; also in ${clean(d.also_in.join(', '))}`:''}</small></li>`).join('')}</ul>`:'<p class="muted">No manuals or books on this Vault deal with this topic.</p>';
+  const cols=g.collections.length?`<h4>Whole collections</h4><ul class="reflist">${g.collections.map(c=>`<li>${link(c.url,c.title)}<small>${Number(c.articles).toLocaleString()} articles</small></li>`).join('')}</ul>`:'';
+  box.innerHTML=`<div class="guidehead"><div><h3>${clean(g.title)}</h3><p>${clean(g.blurb)}</p></div><button class="btn slim" type="button" data-close-topic>Close</button></div>
+    <div class="starters">${g.questions.map(q=>`<button class="btn slim" type="button" data-ask="${clean(q)}">${clean(q)}</button>`).join('')}</div>
+    <div class="guidecols"><div><h4>Reference articles</h4>${articles}${cols}</div><div><h4>Manuals and books</h4>${docs}</div></div>
+    ${g.notes.map(n=>`<div class="inline-note">${clean(n)}</div>`).join('')}`;
+}
+async function loadDocs(reset){
+  const d=guides.docs;if(d.loading)return;
+  if(reset){d.offset=0;$('#doc-list').innerHTML='';}
+  d.loading=true;$('#doc-more').disabled=true;
+  try{
+    const r=await api(`documents?q=${encodeURIComponent(d.q)}&source=${encodeURIComponent(d.source)}&offset=${d.offset}`);
+    if(!r.index){$('#doc-count').textContent='';$('#doc-list').innerHTML=`<li>${empty('The document index is not built on this Vault yet. On the Forge PC run: forge index <Vault>.')}</li>`;$('#doc-more').hidden=true;return;}
+    if(!guides.loadedSources){
+      $('#doc-source').innerHTML='<option value="">All collections</option>'+r.sources.map(s=>`<option value="${clean(s.source)}">${clean(s.title)} (${Number(s.documents).toLocaleString()})</option>`).join('');
+      guides.loadedSources=true;
+    }
+    d.total=r.total;d.offset+=50;
+    $('#doc-count').textContent=`${Number(r.total).toLocaleString()} documents${d.q||d.source?' match':''}`;
+    $('#doc-list').insertAdjacentHTML('beforeend',r.items.map(x=>`<li>${x.url?`<a href="${clean(x.url)}" target="_blank" rel="noopener noreferrer">${clean(x.title)}</a>`:`<span>${clean(x.title)}</span>`}<small>${clean(x.source)}${x.pages?`, ${x.pages} pages`:''}</small></li>`).join('')||(reset?`<li>${empty('No documents match. Try fewer words.')}</li>`:''));
+    $('#doc-more').hidden=d.offset>=r.total;
+  }catch(err){notice(err.message);}
+  finally{d.loading=false;$('#doc-more').disabled=false;}
+}
+let docTimer=null;
+$('#doc-filter').addEventListener('input',e=>{
+  const f=new FormData($('#doc-filter'));guides.docs.q=String(f.get('q')||'').trim();guides.docs.source=String(f.get('source')||'');
+  clearTimeout(docTimer);docTimer=setTimeout(()=>loadDocs(true),250);
+});
+$('#doc-filter').addEventListener('submit',e=>{e.preventDefault();loadDocs(true);});
+$('#doc-more').addEventListener('click',()=>loadDocs(false));
 // ---- two-phase Ask: the quoted answer at once, then (optionally) the model's answer from the same sources
 const ask={seq:0,job:null,poll:null,tick:null,started:0,model:'',phase:'',tokens:0,question:''};
 const PHASES={queued:'Waiting for a free answer slot',searching:'Reading the sources',loading:'Loading the model and reading the sources',thinking:'Reasoning over the sources',writing:'Writing the answer'};
@@ -291,21 +357,21 @@ function renderLibrary(){
   const s=state.library;if(!s)return;
   const k=s.kiwix||{},d=s.documents||{},o=s.ollama||{},v=s.vault||{};
   const books=k.books||[];
-  $('#library-chip').textContent='LIBRARY: '+(books.length?books.length+' ZIM':'NO ZIM')+(d.present?' · '+d.documents+' DOCS':'')+(o.chat_model?' · AI':'');
+  $('#library-chip').textContent=(books.length?`${books.length} ZIM files`:'No ZIM files')+(d.present?`, ${Number(d.documents).toLocaleString()} documents`:'')+(o.chat_model?', local AI ready':'');
   $('#library-chip').className='chip '+(books.length||d.present?'':'warn');
-  $('#library-summary').textContent=v.present?(v.label||'Vault')+' · '+(v.files||0)+' files':'No Vault configured';
+  $('#library-summary').textContent=v.present?`${v.label||'Vault'}, ${v.files||0} files`:'No Vault connected';
   const rows=[
-    ['Vault',v.present?'MOUNTED':(v.configured?'NOT FOUND':'NOT CONFIGURED'),v.present?'good':'warn'],
-    ['Offline library (kiwix-serve)',k.reachable?books.length+' ZIM file(s)':'NOT RUNNING',k.reachable?'good':'bad'],
-    ['Document index',d.present?`${d.documents} documents · ${d.passages} passages`:'NOT BUILT',d.present?'good':'warn'],
-    ['Answer model',o.chat_model||'NONE INSTALLED',o.chat_model?'good':'warn'],
-    ['Ranking model',o.embed_model||'KEYWORDS ONLY',o.embed_model?'good':''],
+    ['Vault',v.present?'Connected':(v.configured?'Not found':'Not set up'),v.present?'good':'warn'],
+    ['Offline library (kiwix-serve)',k.reachable?`${books.length} ZIM files`:'Not running',k.reachable?'good':'bad'],
+    ['Document index',d.present?`${Number(d.documents).toLocaleString()} documents, ${Number(d.passages).toLocaleString()} passages`:'Not built',d.present?'good':'warn'],
+    ['Answer model',o.chat_model||'None installed',o.chat_model?'good':'warn'],
+    ['Ranking model',o.embed_model||'Keywords only',o.embed_model?'good':''],
   ].map(([n,val,c])=>`<div class="statusrow"><b>${clean(n)}</b><span class="${c}">${clean(val)}</span></div>`).join('');
-  const list=books.map(b=>`<div class="statusrow"><b>${clean(b.title)}</b><span>${Number(b.articles).toLocaleString()} articles · <a href="${clean(b.url)}" target="_blank" rel="noopener noreferrer">browse</a></span></div>`).join('');
+  const list=books.map(b=>`<div class="statusrow"><b>${clean(b.title)}</b><span>${Number(b.articles).toLocaleString()} articles, <a href="${clean(b.url)}" target="_blank" rel="noopener noreferrer">browse</a></span></div>`).join('');
   $('#library-list').innerHTML=rows+list;
   const sel=$('#ask-model'),models=(o.models||[]).filter(m=>(m.capabilities||[]).includes('completion')&&!(m.capabilities||[]).includes('embedding'));
   const pref=stored('blackbox_answer_model',null),current=sel.value;
-  sel.innerHTML='<option value="">Quoted passages only (instant)</option>'+models.map(m=>`<option value="${clean(m.name)}">Quotes, then ${clean(m.name)}${m.parameters?' · '+clean(m.parameters):''}${m.name===o.chat_model?' (recommended)':''}</option>`).join('');
+  sel.innerHTML='<option value="">Quoted lines only (instant)</option>'+models.map(m=>`<option value="${clean(m.name)}">Quotes, then an answer from ${clean(m.name)}${m.name===o.chat_model?' (recommended)':''}</option>`).join('');
   const want=sel.dataset.touched?current:(pref!==null?pref:(o.chat_model||''));
   sel.value=want===''||models.some(m=>m.name===want)?want:(o.chat_model||'');
   renderModelSpeed();
@@ -318,17 +384,17 @@ function renderQuickNote(){
   const lib=[books.length?`${books.length} ZIM file${books.length===1?'':'s'}`:'',d.present?`${d.documents} documents`:''].filter(Boolean).join(' and ');
   $('#quick-ask-note').textContent=(lib?`Searches ${lib} on the Vault, plus your local notes. `:'Searches your local notes (no Vault library is running). ')+
     (model?`A quoted answer comes back in seconds, then ${model} writes a fuller one from the same sources.`:
-      o.chat_model?'A quoted answer comes back in seconds. Writing answers with the local model is off (choose a model on the Knowledge page).':'A quoted answer comes back in seconds, with its sources.')+' Nothing leaves this machine.';
+      o.chat_model?'A quoted answer comes back in seconds. Written answers are off (choose a model on the Ask page).':'A quoted answer comes back in seconds, with its sources.')+' Nothing leaves this machine.';
 }
 async function refreshLibrary(){
-  try{state.library=await api('library/status');renderLibrary();}catch(err){$('#library-chip').textContent='LIBRARY: ERROR';}
+  try{state.library=await api('library/status');renderLibrary();}catch(err){$('#library-chip').textContent='Library not answering';$('#library-chip').className='chip error';}
 }
 let armoryFilter='all',customPart=null;
 function minutes(s){const m=Math.round(Number(s)/60);return m>=60?`${Math.floor(m/60)} h ${m%60} min`:`${m} min`;}
 function renderArmory(){
   const a=state.armory;if(!a)return;
   const printers=a.printers||{};
-  $('#armory-chip').textContent=`ARMORY: ${a.parts.length} PARTS`+(a.published?'':' · NOT PUBLISHED')+(a.tools.openscad?' · CUSTOM ON':'');
+  $('#armory-chip').textContent=`${a.parts.length} parts`+(a.published?'':', not built yet')+(a.tools.openscad?', custom builds on':'');
   $('#armory-chip').className='chip '+(a.published?'':'warn');
   const cats=['all',...new Set(a.parts.map(p=>p.category))];
   $('#armory-filter').innerHTML=cats.map(c=>`<button class="btn slim${c===armoryFilter?' active':''}" data-armory-cat="${clean(c)}">${clean(c==='all'?'All parts':c)}</button>`).join('');
@@ -542,7 +608,7 @@ function submit(formId,path,format,success){
 submit('#supply-form','supplies',x=>({...x,quantity:Number(x.quantity),minimum:Number(x.minimum||0)}),'Inventory saved locally.');
 submit('#note-form','notes',null,'Field note saved locally.');
 submit('#waypoint-form','waypoints',x=>({...x,latitude:Number(x.latitude),longitude:Number(x.longitude)}),'Waypoint stored locally.');
-submit('#message-form','messages',x=>({recipient:$('#direct-node').value.trim() || x.recipient,body:x.body}),'Message stored LOCAL ONLY. No transmission occurred.');
+submit('#message-form','messages',x=>({recipient:$('#direct-node').value.trim() || x.recipient,body:x.body}),'Saved in the outbox on this machine. Nothing was sent.');
 $('#power-form').addEventListener('submit',async e=>{
   e.preventDefault();const v=Object.fromEntries(new FormData(e.target));
   try{
@@ -550,7 +616,7 @@ $('#power-form').addEventListener('submit',async e=>{
       capacity_wh:Number(v.capacity_wh),efficiency_percent:Number(v.efficiency_percent),
       reserve_percent:Number(v.reserve_percent),loads_w:{computer:Number(v.computer_w),radios:Number(v.radio_w),sensors:Number(v.sensor_w),other:Number(v.other_w)}
     });
-    $('#power-results').innerHTML=`<div class="metric-grid pair2"><div class="metric"><span>THEORETICAL RUNTIME</span><strong>${data.estimated_hours===null?'No load':clean(data.estimated_hours)+' h'}</strong></div><div class="metric"><span>USABLE ENERGY</span><strong>${clean(data.usable_wh)} Wh</strong></div><div class="metric"><span>CONTINUOUS LOAD</span><strong>${clean(data.total_load_w)} W</strong></div><div class="metric"><span>REQUIRED PER DAY</span><strong>${clean((data.total_load_w*24).toFixed(1))} Wh</strong></div></div><div class="inline-note">${clean(data.warning)}</div>`;
+    $('#power-results').innerHTML=`<div class="metric-grid pair2"><div class="metric"><span>Runtime, in theory</span><strong>${data.estimated_hours===null?'No load':clean(data.estimated_hours)+' h'}</strong></div><div class="metric"><span>Usable energy</span><strong>${clean(data.usable_wh)} Wh</strong></div><div class="metric"><span>Continuous load</span><strong>${clean(data.total_load_w)} W</strong></div><div class="metric"><span>Needed per day</span><strong>${clean((data.total_load_w*24).toFixed(1))} Wh</strong></div></div><div class="inline-note">${clean(data.warning)}</div>`;
   }catch(err){notice(err.message);}
 });
 $('#readiness-list').addEventListener('change',async e=>{
@@ -585,22 +651,28 @@ function openReader(doc){
 function closeReader(){$('#reader').hidden=true;}
 $('#reader-close').addEventListener('click',closeReader);
 $('#reader').addEventListener('click',e=>{if(e.target.id==='reader')closeReader();});
-document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('#reader').hidden)closeReader();});
+document.addEventListener('keydown',e=>{if(e.key!=='Escape')return;if(!$('#reader').hidden)closeReader();else if(document.body.classList.contains('more-open'))setMore(false);});
+$('main').addEventListener('click',()=>{if(document.body.classList.contains('more-open'))setMore(false);});
 $('#auth-form').addEventListener('submit',async e=>{
   e.preventDefault();token=$('#token-field').value.trim();
   try{await api('status');try { sessionStorage.setItem('blackbox_access_token',token); } catch {}$('#auth-gate').hidden=true;await refresh();notice('Access token accepted.');}
   catch(err){notice(err.message);}
 });
-function goTab(name){const b=$$('[data-tab]').find(x=>x.dataset.tab===name);if(b){b.click();window.scrollTo({top:0});}}
+function goTab(name){const b=$$('.navitem[data-tab]').find(x=>x.dataset.tab===name)||$$('[data-tab]').find(x=>x.dataset.tab===name);if(b){b.click();window.scrollTo({top:0});}}
+function setMore(open){document.body.classList.toggle('more-open',open);$('#more-btn').setAttribute('aria-expanded',String(open));$('#more-btn').classList.toggle('active',open);}
+$('#more-btn').addEventListener('click',()=>setMore(!document.body.classList.contains('more-open')));
 $$('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{
-  $$('[data-tab]').forEach(x=>x.classList.toggle('active',x===btn));
-  btn.scrollIntoView({block:'nearest',inline:'center'});
-  $$('.page').forEach(x=>x.classList.toggle('active',x.id===btn.dataset.tab));
-  $('#page-title').textContent=[...btn.childNodes].filter(n=>!(n.classList&&n.classList.contains('glyph'))).map(n=>n.textContent).join('').trim();
-  if(btn.dataset.tab==='system' || btn.dataset.tab==='sensors')refresh();
-  if(btn.dataset.tab==='navigation'){renderOfflineTiles();refreshMaps();}
-  if(btn.dataset.tab==='knowledge')refreshLibrary();
-  if(btn.dataset.tab==='armory')refreshArmory();
+  const tab=btn.dataset.tab;
+  $$('[data-tab]').forEach(x=>x.classList.toggle('active',x.dataset.tab===tab));
+  setMore(false);
+  $$('.page').forEach(x=>x.classList.toggle('active',x.id===tab));
+  const named=$$('.navitem[data-tab]').find(x=>x.dataset.tab===tab)||btn;
+  $('#page-title').textContent=[...named.childNodes].filter(n=>!(n.classList&&n.classList.contains('glyph'))).map(n=>n.textContent).join('').trim();
+  if(tab==='system' || tab==='sensors')refresh();
+  if(tab==='navigation'){renderOfflineTiles();refreshMaps();}
+  if(tab==='knowledge')refreshLibrary();
+  if(tab==='armory')refreshArmory();
+  if(tab==='guides')loadGuides();
 }));
 document.addEventListener('click',async e=>{
   const cite=e.target.closest('[data-cite]');
@@ -615,6 +687,11 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('#ask-retry')){const seq=++ask.seq;await cancelAsk();ask.model=$('#ask-model').value||ask.model;startModel(seq);return;}
   const go=e.target.closest('[data-goto]');
   if(go){goTab(go.dataset.goto);return;}
+  const topicBtn=e.target.closest('[data-topic]');
+  if(topicBtn){openTopic(topicBtn.dataset.topic);return;}
+  if(e.target.closest('[data-close-topic]')){guides.open=null;$('#guide-topic').hidden=true;renderTopics();return;}
+  const starter=e.target.closest('[data-ask]');
+  if(starter){goTab('knowledge');$('#knowledge-form input[name="question"]').value=starter.dataset.ask;runAsk(starter.dataset.ask);return;}
   const cat=e.target.closest('[data-armory-cat]');
   if(cat){armoryFilter=cat.dataset.armoryCat;renderArmory();return;}
   const cust=e.target.closest('[data-customise]');

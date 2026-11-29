@@ -747,65 +747,89 @@ class KiwixClient:
                          "rank": 1.0 - pos / max(len(items), 1)})
         return hits
 
-    def titles(self, phrases: Tuple[Sequence[str], Sequence[str]], *, limit: int = 2) -> List[dict]:
-        """Articles whose TITLE names what was asked about ("hypothermia" -> WikiMed's "Hypothermia", "heat
-        stroke" -> "Heat stroke"), from reference books (encyclopedias, agency guides, how-to wikis; not forums,
-        not the PDF collections, which the document index covers). Full-text search ranks by word counts and
-        often misses the one article named for the subject; an exact title match is the most precise hit there
-        is. Word pairs are tried first; single words only when no pair names an article ("heat stroke" must not
-        fall back to "Stroke")."""
+    # Reference books for title lookups, best first: medical and agency sources before general encyclopedias.
+    TITLE_BOOK_ORDER = ("wikipedia_en_medicine", "mdwiki", "ready.gov", "appropedia", "wikipedia", "ifixit",
+                        "cd3wd", "wikibooks", "wikivoyage")
+
+    def reference_books(self) -> List[dict]:
+        """Books worth a title lookup: encyclopedias, agency guides and how-to wikis; not forums and not the
+        PDF collections (the document index covers those)."""
         books = [b for b in self.books() if b.get("articles", 0) > 50 and "stackexchange" not in b["book"]
                  and not b["book"].startswith("zimgit")]
+
+        def rank(b):
+            return next((i for i, prefix in enumerate(self.TITLE_BOOK_ORDER) if b["book"].startswith(prefix)),
+                        len(self.TITLE_BOOK_ORDER))
+        return sorted(books, key=rank)
+
+    @staticmethod
+    def _norm_title(text: str) -> str:
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    def title_lookup(self, book: dict, phrase: str) -> Optional[dict]:
+        """The article in `book` titled `phrase` (plural or singular, "Burn (injury)" for "burn"), or None.
+        Titles qualified with a proper name ("Deep Cuts (A Perfect Circle)") are works, not subjects."""
+        want = self._norm_title(phrase)
+        forms = {want, want + "s", want + "es", want[:-1] if want.endswith("s") else want}
+        params = urllib.parse.urlencode({"content": book["book"], "term": phrase, "count": 8})
+        try:
+            status, _, raw = http_request(f"{self.base}/suggest?{params}", timeout=self.timeout, max_bytes=1 << 20)
+            rows = json.loads(raw.decode("utf-8")) if status == 200 else []
+        except (ServiceError, ValueError, UnicodeDecodeError):
+            return None
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or row.get("kind") != "path" or not row.get("path"):
+                continue
+            label = squash(str(row.get("value") or row.get("label") or ""))
+            label_core = re.sub(r"\s*\|.*$", "", label)                       # "Avalanche | Ready.gov"
+            qualifier = re.search(r"\(([^)]*)\)\s*$", label_core)
+            if qualifier and re.search(r"\b[A-Z][a-z]", qualifier.group(1)):
+                continue
+            core = re.sub(r"\s*\([^)]*\)\s*$", "", label_core)               # "Burn (injury)" -> "Burn"
+            if self._norm_title(core) in forms:
+                return {"book": book["book"], "path": urllib.parse.quote(str(row["path"]), safe="/%:@!$&'()*+,;=-._~"),
+                        "title": label, "book_title": book["title"], "snippet": "", "rank": 2.0, "title_match": phrase}
+        return None
+
+    def titles(self, phrases: Tuple[Sequence[str], Sequence[str]], *, limit: int = 2) -> List[dict]:
+        """Articles whose TITLE names what was asked about ("hypothermia" -> WikiMed's "Hypothermia", "heat
+        stroke" -> "Heat stroke"). Full-text search ranks by word counts and often misses the one article named
+        for the subject; an exact title match is the most precise hit there is. Word pairs are tried first;
+        single words only when no pair names an article ("heat stroke" must not fall back to "Stroke")."""
+        books = self.reference_books()
         pairs, singles = phrases
         if not books or not (pairs or singles):
             return []
-
-        def norm(text: str) -> str:
-            return re.sub(r"[^a-z0-9]", "", text.lower())
-
-        def lookup(book: dict, phrase: str) -> List[dict]:
-            want = norm(phrase)
-            forms = {want, want + "s", want + "es", want[:-1] if want.endswith("s") else want}
-            params = urllib.parse.urlencode({"content": book["book"], "term": phrase, "count": 8})
-            try:
-                status, _, raw = http_request(f"{self.base}/suggest?{params}", timeout=self.timeout,
-                                              max_bytes=1 << 20)
-                rows = json.loads(raw.decode("utf-8")) if status == 200 else []
-            except (ServiceError, ValueError, UnicodeDecodeError):
-                return []
-            out = []
-            for row in rows if isinstance(rows, list) else []:
-                if not isinstance(row, dict) or row.get("kind") != "path" or not row.get("path"):
-                    continue
-                label = squash(str(row.get("value") or row.get("label") or ""))
-                label_core = re.sub(r"\s*\|.*$", "", label)                       # "Avalanche | Ready.gov"
-                qualifier = re.search(r"\(([^)]*)\)\s*$", label_core)
-                if qualifier and re.search(r"\b[A-Z][a-z]", qualifier.group(1)):
-                    continue       # "Deep Cuts (A Perfect Circle)": a work or a name, not the subject
-                core = re.sub(r"\s*\([^)]*\)\s*$", "", label_core)               # "Burn (injury)" -> "Burn"
-                if norm(core) in forms:
-                    out.append({"book": book["book"], "path": urllib.parse.quote(str(row["path"]), safe="/%:@!$&'()*+,;=-._~"),
-                                "title": label, "book_title": book["title"], "snippet": "", "rank": 2.0,
-                                "title_match": phrase})
-                    break
-            return out
 
         def run(group: Sequence[str]) -> List[dict]:
             if not group:
                 return []
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-                jobs = [(ph, pool.submit(lookup, b, ph)) for ph in group for b in books]
-                found = [h for _, job in jobs for h in job.result()]
-            order = {ph: i for i, ph in enumerate(group)}
-            found.sort(key=lambda h: order[h["title_match"]])
+                jobs = [pool.submit(self.title_lookup, b, ph) for ph in group for b in books]
+                found = [job.result() for job in jobs]
             out, seen = [], set()
-            for h in found:
-                if norm(h["title"]) not in seen:       # the same article in WikiMed and MDWiki: keep the first
-                    seen.add(norm(h["title"]))
+            for h in found:                 # phrase order, then book order
+                if h and self._norm_title(h["title"]) not in seen:   # WikiMed and MDWiki both have it: keep one
+                    seen.add(self._norm_title(h["title"]))
                     out.append(h)
             return out[:limit]
 
         return run(pairs) or run(singles)
+
+    def resolve_titles(self, phrases: Sequence[str]) -> List[dict]:
+        """For each phrase, the first reference book that has an article with that exact title (in book order)."""
+        books = self.reference_books()
+        if not books or not phrases:
+            return []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            jobs = {ph: [pool.submit(self.title_lookup, b, ph) for b in books] for ph in phrases}
+            out, seen = [], set()
+            for ph, futures in jobs.items():
+                hit = next((f.result() for f in futures if f.result()), None)
+                if hit and self._norm_title(hit["title"]) not in seen:
+                    seen.add(self._norm_title(hit["title"]))
+                    out.append(hit)
+        return out
 
     def content_url(self, book: str, path: str) -> str:
         """`path` is already percent-encoded (as kiwix-serve publishes it)."""

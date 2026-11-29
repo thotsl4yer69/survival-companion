@@ -98,20 +98,22 @@ def main() -> int:
             page.goto(base, wait_until="networkidle")
             page.fill("#token-field", TOKEN)
             page.click("#auth-form button")
-            page.wait_for_selector("#m-service:text-is('ONLINE')")
+            page.wait_for_selector("#m-service:text-is('Online')")
 
             # ---- deck: needs attention, bad first; metric caption fixed; no slogan hero
             page.wait_for_selector("#attention-list li.att.bad")
             items = page.eval_on_selector_all("#attention-list li.att", "els => els.map(e => [e.className, e.innerText])")
             text = " | ".join(t for _, t in items)
-            assert "bad" in items[0][0] and "Wound dressings has expired" in items[0][1], items
-            for expect in ("AA batteries expires in 12 days", "Drinking water is below its minimum",
+            assert "bad" in items[0][0] and "Wound dressings\nExpired 3 days ago" in items[0][1], items
+            for expect in ("AA batteries\nExpires in 12 days", "Drinking water\nBelow minimum: 18 L on hand, minimum 40 L",
                            "1 message to review before resending"):
                 assert expect in text, (expect, text)
             assert "Rice" not in text, text
             assert page.locator(".hero").count() == 0
             review = page.inner_text("#m-review").strip() + "|" + page.inner_text("#m-review + small").strip()
-            assert review == "1 need manual review|Released is not proof of delivery", review
+            assert review == "1 need manual review|Sent by the radio is not proof it arrived", review
+            assert page.inner_text("#readiness-word") == "Act now", page.inner_text("#readiness-word")
+            assert page.get_attribute("#readiness", "data-level") == "act"
             assert "Generator test" in page.inner_text("#recent-notes") and "**" not in page.inner_text("#recent-notes")
             assert "Rally point" in page.inner_text("#recent-waypoints")
             if shots:
@@ -126,11 +128,11 @@ def main() -> int:
             page.fill("#quick-ask input[name=question]", "How do I kill Giardia in water?")
             page.click("#quick-ask button")
             assert page.locator("#knowledge.page.active").count() == 1
-            page.wait_for_selector(".answer h4:has-text('QUOTED FROM THE LIBRARY')", timeout=20_000)
+            page.wait_for_selector(".answer h4:has-text('Quoted from the library')", timeout=20_000)
             page.wait_for_selector("#ask-progress:has-text('qwen3:4b')", timeout=10_000)
             quoted = page.inner_text(".answer")
             assert "Carbon monoxide" not in quoted, "an off-topic sentence was quoted: " + quoted
-            page.wait_for_selector(".answer h4:has-text('LOCAL MODEL')", timeout=60_000)
+            page.wait_for_selector(".answer h4:has-text('Answer written by')", timeout=60_000)
             listed = page.locator("#knowledge-results > ol.sources > li").count()
             folded = page.locator(".moresrc ol.sources > li").count()
             assert listed == 1 and folded >= 1, (listed, folded)
@@ -167,13 +169,33 @@ def main() -> int:
             page.wait_for_selector("#armory-build", state="hidden", timeout=600_000)
             chip = page.inner_text("#armory-chip")
             if real_openscad:
-                assert "NOT PUBLISHED" not in chip, chip
+                assert "not built yet" not in chip, chip
                 page.wait_for_selector("#armory-grid .partcard img")
                 assert page.locator("#armory-grid .partcard img").count() >= 5
                 assert page.locator("#armory-grid a.btn:has-text('STL')").count() >= 5
             print("armory:", chip, "(real OpenSCAD build)" if real_openscad else "(stand-in build)")
             if shots:
                 page.screenshot(path=str(shots / "armory-built.png"))
+
+            # ---- Guides: topics, a topic's sources and starter questions, every document A to Z
+            page.click('.navitem[data-tab="guides"]')
+            page.wait_for_selector("#guide-topics .topic[data-topic='water']")
+            assert page.locator("#guide-topics .topic").count() >= 12
+            page.wait_for_selector("#doc-list li a")
+            assert "documents" in page.inner_text("#doc-count")
+            page.click("#guide-topics .topic[data-topic='water']")
+            page.wait_for_selector("#guide-topic .guidehead h3:text-is('Water')")
+            assert page.locator("#guide-topic [data-ask]").count() >= 2
+            page.fill("#doc-filter input[name=q]", "zzzz-no-such-title")
+            page.wait_for_selector("#doc-list .empty")
+            page.fill("#doc-filter input[name=q]", "")
+            page.wait_for_selector("#doc-list li a")
+            page.locator("#guide-topic [data-ask]").first.click()
+            assert page.locator("#knowledge.page.active").count() == 1
+            page.wait_for_selector(".answer h4", timeout=30_000)
+            if shots:
+                page.click('.navitem[data-tab="guides"]')
+                page.screenshot(path=str(shots / "guides.png"))
 
             # ---- map: plain guidance when the Vault has no map
             page.click('[data-tab="navigation"]')
@@ -189,16 +211,21 @@ def main() -> int:
             phone.goto(base, wait_until="networkidle")
             phone.fill("#token-field", TOKEN)
             phone.click("#auth-form button")
-            phone.wait_for_selector("#m-service:text-is('ONLINE')")
-            phone.locator('[data-tab="system"]').click()
-            phone.wait_for_timeout(400)
-            nav = phone.locator(".sidebar nav").bounding_box()
-            tab = phone.locator('[data-tab="system"]').bounding_box()
-            assert tab["x"] >= nav["x"] - 1 and tab["x"] + tab["width"] <= nav["x"] + nav["width"] + 1, (nav, tab)
+            phone.wait_for_selector("#m-service:text-is('Online')")
+            assert phone.locator(".bottomnav").is_visible() and not phone.locator(".sidebar").is_visible()
+            phone.click("#more-btn")                               # the rest of the pages, as a sheet
+            assert phone.locator(".sidebar").is_visible()
+            phone.locator('.navitem[data-tab="system"]').click()
+            assert not phone.locator(".sidebar").is_visible(), "the sheet closes after choosing a page"
+            assert phone.locator("#system.page.active").count() == 1 and phone.inner_text("#page-title") == "System"
+            phone.locator('.bottomnav [data-tab="supplies"]').click()
+            assert phone.locator("#supplies.page.active").count() == 1
+            assert "active" in phone.get_attribute('.bottomnav [data-tab="supplies"]', "class")
+            phone.locator('.bottomnav [data-tab="overview"]').click()
             order = phone.eval_on_selector_all("#overview > *", "els => els.map(e => e.className)")
-            assert order[0].startswith("deck-top"), order
+            assert order[0].startswith("readiness"), order
             if shots:
-                phone.locator('[data-tab="overview"]').click()
+                phone.locator('.bottomnav [data-tab="overview"]').click()
                 phone.screenshot(path=str(shots / "phone.png"), full_page=True)
             assert not problems, problems
             browser.close()

@@ -20,3 +20,4 @@
 *.gguf binary
 *.zim binary
 *.pbf binary
+*.woff2 binary

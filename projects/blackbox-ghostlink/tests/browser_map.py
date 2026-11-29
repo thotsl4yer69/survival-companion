@@ -69,7 +69,7 @@ def main() -> int:
             page.goto(base, wait_until="networkidle")
             page.fill("#token-field", TOKEN)
             page.click("#auth-form button")
-            page.wait_for_selector("#m-service:text-is('ONLINE')")
+            page.wait_for_selector("#m-service:text-is('Online')")
             if not args.vault:
                 page.evaluate("""async (t) => { await fetch('/api/waypoints', {method: 'POST', headers:
                     {'Authorization': 'Bearer ' + t, 'Content-Type': 'application/json'}, body: JSON.stringify(
