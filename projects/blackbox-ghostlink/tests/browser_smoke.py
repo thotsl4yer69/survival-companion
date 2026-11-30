@@ -48,6 +48,9 @@ def main():
                 page.click('#auth-form button')
                 page.wait_for_selector("#m-service:text-is('Online')")
                 assert not page.locator('#auth-gate').is_visible()
+                # an empty stockpile is not "all clear": the deck asks for the first supplies
+                page.wait_for_selector("#attention-list li:has-text('Nothing in the stockpile yet')")
+                assert page.inner_text("#readiness-word") != "All clear"
                 page.click('[data-tab="supplies"]')
                 page.fill('#supply-form input[name="name"]','QA actual value')
                 page.fill('#supply-form input[name="quantity"]','2')

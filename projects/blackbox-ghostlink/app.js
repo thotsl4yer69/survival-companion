@@ -128,6 +128,7 @@ function renderAttention(){
     if(d!==null&&d<0)items.push(['bad',x.name,`Expired ${plural(-d,'day')} ago (${x.expiry})`,'supplies','Stockpile']);
     else if(d!==null&&d<=30)items.push(['warn',x.name,`${d===0?'Expires today':'Expires in '+plural(d,'day')} (${x.expiry})`,'supplies','Stockpile']);
   }
+  if(s&&!state.supplies.length)items.push(['warn','Nothing in the stockpile yet','Add water, food, medicine and batteries with a minimum and an expiry date, and this page warns you before they run low or go off','supplies','Stockpile']);
   const review=state.messages.filter(m=>m.direction==='outgoing'&&REVIEW_STATES.includes(m.status));
   if(review.length)items.push(['warn',`${plural(review.length,'message')} to review before resending`,'The radio outcome is failed or unknown','messages','GHOSTLINK']);
   if(s){
