@@ -948,6 +948,7 @@ async function rxLoadPresets(){
   if(rx.presets)return;
   rx.presets=await api('sdr/presets');
   $('#rx-modesel').innerHTML=Object.entries(rx.presets.modes).map(([k,v])=>`<option value="${clean(k)}">${clean(v)}</option>`).join('');
+  $('#rx-modesel').value='nfm';                      // matches the placeholder channel (UHF CB 5)
   $('#rx-presets').innerHTML=rx.presets.groups.map(g=>`<div><h4>${clean(g.group)}</h4><div class="row">${g.items.map(i=>
     `<button type="button" class="chan" data-rx-hz="${Number(i.hz)}" data-rx-mode="${clean(i.mode)}" title="${clean(MHZ(i.hz))} MHz"><b>${clean(i.name)}</b><small>${clean(i.note)}</small></button>`).join('')}</div></div>`).join('');
   $('#rx-cb').innerHTML=rx.presets.cb.map(c=>`<option value="${Number(c.hz)}"${c.channel===5?' selected':''}>Channel ${Number(c.channel)} · ${clean(MHZ(c.hz))}${c.note?' · '+clean(c.note):''}</option>`).join('');
@@ -1105,8 +1106,8 @@ async function rxOpen(){
   await rxRefresh();
   rxLoadRecordings();
   if(rx.st&&rx.st.mode==='scan')rxPollScan();else api('sdr/scan').then(rxPaintScan).catch(()=>{});
-  if(rx.st&&rx.st.mode==='aircraft')rxPollAir();
-  if(rx.st&&rx.st.mode==='sensors')rxPoll433();
+  if(rx.st&&rx.st.mode==='aircraft')rxPollAir();else if(!$('#rx-air tr'))rxPaintAir({aircraft:[],running:false});
+  if(rx.st&&rx.st.mode==='sensors')rxPoll433();else if(!$('#rx-433').children.length)$('#rx-433').innerHTML=empty('Press Listen to hear 433 MHz sensors.');
 }
 $('#rx-check').addEventListener('click',()=>rxRefresh(true));
 $('#rx-form').addEventListener('submit',e=>{e.preventDefault();const mhz=Number($('#rx-mhz').value);if(!(mhz>0))return notice('Enter a frequency in MHz, for example 476.525');rxListen(Math.round(mhz*1e6),$('#rx-modesel').value);});
