@@ -24,7 +24,7 @@ import zlib
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
-INDEX_VERSION = 2
+INDEX_VERSION = 3
 MAX_RESULTS = 20
 
 # --------------------------------------------------------------------------- PMTiles v3
@@ -363,7 +363,9 @@ ESSENTIAL_LABELS = {"hospital": "Hospital or clinic", "pharmacy": "Pharmacy", "p
                     "ambulance": "Ambulance", "water": "Drinking water", "fuel": "Fuel", "shelter": "Shelter or camp",
                     "toilets": "Toilets", "food": "Food shop", "hardware": "Hardware"}
 SKIP_POI = {"administrative", "industrial", "residential", "commercial", "construction", "brownfield", "greenfield",
-            "retail", "platform", "landfill", "quarry", "railway", "farmland", "farmyard", "allotments", "unknown"}
+            "retail", "platform", "landfill", "quarry", "railway", "farmland", "farmyard", "allotments", "unknown",
+            "bus_stop", "stop", "parking", "bicycle_parking", "parking_space", "vending_machine", "waste_basket",
+            "bench", "post_box", "recycling", "charging_point"}
 ROAD_KINDS = {"highway": "Highway", "major_road": "Road", "medium_road": "Road", "minor_road": "Street", "path": "Track or path",
               "other": "Road"}
 WATER_LINE = {"river": "River", "stream": "Creek", "canal": "Channel", "drain": "Drain", "ditch": "Drain"}
@@ -490,10 +492,11 @@ def harvest(archive: PMTiles, progress: Optional[Callable[[int, int], None]] = N
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS places(id INTEGER PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, label TEXT NOT NULL,
-  rank INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, near TEXT NOT NULL DEFAULT '', source TEXT NOT NULL);
+  rank INTEGER NOT NULL, lat REAL NOT NULL, lon REAL NOT NULL, near TEXT NOT NULL DEFAULT '', area TEXT NOT NULL DEFAULT '',
+  source TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS places_kind ON places(kind, lat, lon);
 CREATE INDEX IF NOT EXISTS places_geo ON places(lat, lon);
-CREATE VIRTUAL TABLE IF NOT EXISTS places_fts USING fts5(name, content='places', content_rowid='id',
+CREATE VIRTUAL TABLE IF NOT EXISTS places_fts USING fts5(name, near, area, content='places', content_rowid='id',
   tokenize="unicode61 remove_diacritics 2", prefix='2 3 4');
 """
 
@@ -553,31 +556,46 @@ def build_index(maps: List[Path], db_path: Path, progress: Optional[Callable[[di
         if stop is not None and stop.is_set():
             raise InterruptedError("place index build stopped")
     rows = list(keep.values())
-    # "near": the closest town or suburb, so "Hargreaves Street" reads "Hargreaves Street, Bendigo".
-    grid: Dict[Tuple[int, int], List[Tuple[float, float, str, int]]] = {}
+    # Where a thing is, in words people use: "Hargreaves Street, Ironbark, Bendigo"; "Long Gully, Bendigo".
+    local_kinds = ("suburb", "town", "city", "village")
+    area_kinds = ("city", "town")
+    place_kinds = ("suburb", "village", "neighbourhood", "quarter", "hamlet", "locality", "isolated_dwelling", "farm")
+    grids: Dict[str, Dict[Tuple[int, int], List[Tuple[float, float, str, int]]]] = {"local": {}, "area": {}}
     for name, kind, label, rank, lat, lon, src in rows:
-        if kind in ("city", "town", "suburb", "village", "quarter", "hamlet", "locality", "neighbourhood"):
-            grid.setdefault((int(lat * 10 // 1), int(lon * 10 // 1)), []).append((lat, lon, name, rank))
+        cell = (int(lat * 10 // 1), int(lon * 10 // 1))
+        if kind in local_kinds:
+            grids["local"].setdefault(cell, []).append((lat, lon, name, rank))
+        if kind in area_kinds:
+            grids["area"].setdefault((int(lat * 4 // 1), int(lon * 4 // 1)), []).append((lat, lon, name, rank))
 
-    def near(lat: float, lon: float, own: str) -> str:
+    def closest(which: str, lat: float, lon: float, own: str, max_km: float) -> str:
         best = None
-        gy, gx = int(lat * 10 // 1), int(lon * 10 // 1)
+        scale = 10 if which == "local" else 4
+        gy, gx = int(lat * scale // 1), int(lon * scale // 1)
         for dy in (-1, 0, 1):
             for dx in (-1, 0, 1):
-                for plat, plon, pname, prank in grid.get((gy + dy, gx + dx), ()):
+                for plat, plon, pname, prank in grids[which].get((gy + dy, gx + dx), ()):
                     if pname == own:
                         continue
-                    d = haversine_km(lat, lon, plat, plon) - prank * 0.02   # prefer the bigger place at similar range
-                    if best is None or d < best[0]:
+                    km = haversine_km(lat, lon, plat, plon)
+                    d = km - prank * 0.02          # prefer the bigger place at a similar range
+                    if km <= max_km and (best is None or d < best[0]):
                         best = (d, pname)
-        return best[1] if best and best[0] < 12 else ""
+        return best[1] if best else ""
 
+    def where(name: str, kind: str, lat: float, lon: float) -> Tuple[str, str]:
+        if kind in ("city", "country", "region", "state"):
+            return "", ""
+        area = closest("area", lat, lon, name, 30)
+        if kind in place_kinds or kind == "town":
+            return "", area
+        near = closest("local", lat, lon, name, 12)
+        return near, ("" if area == near else area)
     con = sqlite3.connect(tmp)
     try:
         con.executescript(SCHEMA)
-        con.executemany("INSERT INTO places(name,kind,label,rank,lat,lon,near,source) VALUES(?,?,?,?,?,?,?,?)",
-                        ((n, k, lab, r, round(la, 6), round(lo, 6),
-                          "" if k in ("city", "country", "region", "state") else near(la, lo, n), s)
+        con.executemany("INSERT INTO places(name,kind,label,rank,lat,lon,near,area,source) VALUES(?,?,?,?,?,?,?,?,?)",
+                        ((n, k, lab, r, round(la, 6), round(lo, 6), *where(n, k, la, lo), s)
                          for n, k, lab, r, la, lo, s in rows))
         con.execute("INSERT INTO places_fts(places_fts) VALUES('rebuild')")
         con.execute("INSERT OR REPLACE INTO meta VALUES('signature', ?)", (map_signature([Path(m) for _, m in ordered]),))
@@ -723,15 +741,24 @@ class Places:
 
     # ---- queries
     def _connect(self) -> Optional[sqlite3.Connection]:
+        """The index, or None while there is none in this version's format (an older one is being rebuilt)."""
         if not self.db_path.is_file():
             return None
         con = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key='signature'").fetchone()
+        except sqlite3.Error:
+            row = None
+        if not row or not str(row[0]).startswith(f"v{INDEX_VERSION}|"):
+            con.close()
+            return None
         con.row_factory = sqlite3.Row
         return con
 
     @staticmethod
     def _row(r: sqlite3.Row, lat: Optional[float], lon: Optional[float]) -> dict:
-        out = {"name": r["name"], "kind": r["kind"], "label": r["label"], "lat": r["lat"], "lon": r["lon"], "near": r["near"]}
+        out = {"name": r["name"], "kind": r["kind"], "label": r["label"], "lat": r["lat"], "lon": r["lon"], "near": r["near"],
+               "area": r["area"]}
         if lat is not None and lon is not None:
             out["distance_km"] = round(haversine_km(lat, lon, r["lat"], r["lon"]), 2)
             out["bearing"] = compass(bearing_deg(lat, lon, r["lat"], r["lon"]))
@@ -753,7 +780,7 @@ class Places:
             return {"query": text, "results": []}
         try:
             rows = con.execute(
-                "SELECT p.*, bm25(places_fts) AS score FROM places_fts JOIN places p ON p.id = places_fts.rowid "
+                "SELECT p.*, bm25(places_fts, 4.0, 1.0, 1.0) AS score FROM places_fts JOIN places p ON p.id = places_fts.rowid "
                 "WHERE places_fts MATCH ? ORDER BY score LIMIT 400", (q,)).fetchall()
         except sqlite3.OperationalError:
             rows = []
@@ -774,7 +801,7 @@ class Places:
         ranked = sorted(rows, key=score, reverse=True)
         out, shown = [], set()
         for r in ranked:
-            key = (r["name"].casefold(), r["label"], r["near"])
+            key = (r["name"].casefold(), r["label"], r["near"], r["area"])
             if key in shown:
                 continue
             shown.add(key)

@@ -209,7 +209,7 @@ function popupHtml(kind, p, lngLat) {
       <small>${p.altitude_ft != null ? esc(Math.round(p.altitude_ft) + ' ft') : 'Altitude unknown'}${p.speed_kt != null ? ' · ' + esc(Math.round(p.speed_kt) + ' kt') : ''}${p.track != null ? ' · ' + esc(Math.round(p.track) + '°') : ''}</small>
       <small>Last heard ${esc(p.age_s)} s ago</small>`;
   }
-  return `<strong>${esc(p.name)}</strong><small>${esc(p.label)}${p.near ? ', ' + esc(p.near) : ''}</small>
+  return `<strong>${esc(p.name)}</strong><small>${esc([p.label, p.near, p.area].filter(Boolean).join(', '))}</small>
     <small>${esc(where)}<br>${esc(grid)}</small>
     <div class="actions"><button class="btn slim" type="button" data-save-place="${esc(JSON.stringify({ name: p.name, lat: lngLat.lat, lon: lngLat.lng, kind: p.kind || '' }))}">Save as waypoint</button>
     <button class="btn slim" type="button" data-set-me="${esc(JSON.stringify({ lat: lngLat.lat, lon: lngLat.lng }))}">I am here</button></div>`;
@@ -291,11 +291,11 @@ export function setWaypoints(points) {
   update('waypoints');
 }
 export function setResults(list) {
-  data.results = fc((list || []).map(r => point(r.lon, r.lat, { name: r.name, label: r.label, near: r.near || '', kind: r.kind || '' })));
+  data.results = fc((list || []).map(r => point(r.lon, r.lat, { name: r.name, label: r.label, near: r.near || '', area: r.area || '', kind: r.kind || '' })));
   update('results');
 }
 export function setPin(place) {
-  data.pin = fc(place ? [point(place.lon, place.lat, { name: place.name || 'Dropped pin', label: place.label || '', near: place.near || '', kind: place.kind || '' })] : []);
+  data.pin = fc(place ? [point(place.lon, place.lat, { name: place.name || 'Dropped pin', label: place.label || '', near: place.near || '', area: place.area || '', kind: place.kind || '' })] : []);
   update('pin');
   if (place && map) openPopup('place', data.pin.features[0]);
 }

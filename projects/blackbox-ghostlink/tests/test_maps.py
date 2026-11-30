@@ -75,7 +75,12 @@ class PlacesIndexTests(unittest.TestCase):
         self.assertEqual(r["results"][0]["kind"], "city")
         r = self.places.search("hargreaves st")         # abbreviation expanded, last word as a prefix
         self.assertEqual(r["results"][0]["name"], "Hargreaves Street")
-        self.assertTrue(r["results"][0]["near"])        # "Hargreaves Street, <suburb>"
+        top = r["results"][0]
+        self.assertIn("Bendigo", (top["near"], top["area"]))   # "Hargreaves Street, Bendigo" (or "<suburb>, Bendigo")
+        r = self.places.search("hargreaves st bendigo")  # the town name narrows it too
+        self.assertEqual(r["results"][0]["name"], "Hargreaves Street")
+        suburb = next(x for x in self.places.search("long gully")["results"] if x["kind"] == "suburb")
+        self.assertEqual((suburb["near"], suburb["area"]), ("", "Bendigo"))   # a suburb reads "Long Gully, Bendigo"
         r = self.places.search("long gul")
         self.assertIn("Long Gully", [x["name"] for x in r["results"]])
 
@@ -107,6 +112,17 @@ class PlacesIndexTests(unittest.TestCase):
         for q in ('"', "a OR", "NEAR(", "*", "st -", "'); DROP TABLE places;--", "x" * 500):
             r = self.places.search(q)
             self.assertIsInstance(r["results"], list)
+
+    def test_an_index_in_an_older_format_is_not_used(self):
+        old = self.tmp / "old.sqlite3"
+        shutil.copyfile(self.db, old)
+        con = sqlite3.connect(old)
+        con.execute("UPDATE meta SET value = 'v1|x' WHERE key = 'signature'")
+        con.commit()
+        con.close()
+        r = places.Places(old, lambda: self.maps).search("bendigo")
+        self.assertEqual(r["results"], [])
+        self.assertTrue(r["index"]["stale"])
 
     def test_status_and_staleness(self):
         st = self.places.status()

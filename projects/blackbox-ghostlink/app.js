@@ -641,7 +641,7 @@ function showResults(title,note,list,{fit=true}={}){
   mapUI.results=list;
   $('#map-side').hidden=false;$('#map-side-title').textContent=title;$('#map-side-note').textContent=note||'';
   $('#map-side').dataset.waiting=list.length?'':'1';
-  $('#map-results').innerHTML=list.map((r,i)=>`<li><button type="button" data-place-idx="${i}"><strong>${clean(r.name)}</strong><small>${clean(r.label)}${r.near?', '+clean(r.near):''}</small>${r.distance_km!=null?`<span class="dist">${clean(geo.dist(r.distance_km))}<small>${clean(r.bearing||'')}</small></span>`:''}</button></li>`).join('');
+  $('#map-results').innerHTML=list.map((r,i)=>`<li><button type="button" data-place-idx="${i}"><strong>${clean(r.name)}</strong><small>${clean([r.label,r.near,r.area].filter(Boolean).join(', '))}</small>${r.distance_km!=null?`<span class="dist">${clean(geo.dist(r.distance_km))}<small>${clean(r.bearing||'')}</small></span>`:''}</button></li>`).join('');
   mapModule.setResults(list);
   const ref=reference();
   if(fit&&list.length)mapModule.fitTo(list.slice(0,6).map(r=>({lat:r.lat,lon:r.lon})).concat(ref&&list[0].distance_km!=null&&list[0].distance_km<60?[{lat:ref.lat,lon:ref.lon}]:[]));
