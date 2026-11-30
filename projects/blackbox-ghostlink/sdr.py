@@ -153,6 +153,27 @@ def _no_window() -> dict:
     return {}
 
 
+def end_process(proc: subprocess.Popen, grace: float = 3.0) -> None:
+    """Stop a tool and anything it started. A tool run through a .cmd/.bat wrapper or a Python launcher on Windows is
+    a grandchild of the process we hold; TerminateProcess on the wrapper alone would leave it holding the dongle."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10, **_no_window())
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        proc.terminate()
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=grace)
+    except OSError:
+        pass
+
+
 def usb_devices_linux(root: Path = Path("/sys/bus/usb/devices")) -> List[dict]:
     out = []
     if not root.is_dir():
@@ -834,14 +855,7 @@ class Receiver:
             if proc is None:
                 return
             self._finish_locked()
-        try:
-            proc.terminate()
-            proc.wait(timeout=3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=3)
-        except OSError:
-            pass
+        end_process(proc)
 
     close = stop
 

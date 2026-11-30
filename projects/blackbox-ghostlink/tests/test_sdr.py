@@ -39,6 +39,28 @@ def fake_tools(folder: Path, tools=sdr.TOOL_NAMES) -> Path:
     return folder
 
 
+def alive(pid: int) -> bool:
+    if os.name == "nt":
+        import ctypes
+        kernel = ctypes.windll.kernel32
+        handle = kernel.OpenProcess(0x1000, False, pid)          # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            kernel.GetExitCodeProcess(handle, ctypes.byref(code))
+            return code.value == 259                                # STILL_ACTIVE
+        finally:
+            kernel.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
 def wait_for(fn, timeout=10.0, step=0.05):
     end = time.time() + timeout
     while time.time() < end:
@@ -232,7 +254,8 @@ class ReceiverTests(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.tools = fake_tools(self.tmp / "tools")
         self.log = self.tmp / "argv.log"
-        self.env = mock.patch.dict(os.environ, {"FAKE_SDR_LOG": str(self.log), "FAKE_SDR_STATE": "ok",
+        self.pids = self.tmp / "pids.log"
+        self.env = mock.patch.dict(os.environ, {"FAKE_SDR_LOG": str(self.log), "FAKE_SDR_PIDS": str(self.pids), "FAKE_SDR_STATE": "ok",
                                                 "FAKE_SDR_PEAKS": "96100000,103900000"})
         self.env.start()
         self.rx = sdr.Receiver(self.tmp / "state", sdr_dir=str(self.tools), usb_lister=lambda: list(PLUGGED))
@@ -360,6 +383,19 @@ class ReceiverTests(unittest.TestCase):
         self.assertTrue(view)
         self.assertEqual({d["model"] for d in view["devices"]}, {"Acurite-Tower", "Fineoffset-WH51"})
         self.assertEqual(self.runs("rtl_433")[-1][:3], ["rtl_433", "-F", "json"])
+
+    def test_stop_ends_the_tool_itself_not_just_its_wrapper(self):
+        # On Windows the fake tools run as cmd.exe -> python, like a .cmd wrapper around a real tool; stopping must end
+        # the process that holds the dongle, or the next activity finds it busy.
+        self.rx.listen_sensors()
+        line = wait_for(lambda: self.pids.exists() and next((x for x in self.pids.read_text().splitlines()
+                                                             if x.startswith("rtl_433 ")), None), 10)
+        self.assertTrue(line)
+        pid = int(line.split()[1])
+        self.assertTrue(alive(pid))
+        self.rx.stop()
+        self.assertTrue(wait_for(lambda: not alive(pid), 10), f"rtl_433 (pid {pid}) still running after stop")
+        self.assertEqual(self.rx.status()["mode"], "idle")
 
     def test_one_activity_at_a_time(self):
         self.rx.listen(156_800_000, "nfm")

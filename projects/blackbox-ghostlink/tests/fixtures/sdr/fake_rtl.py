@@ -5,6 +5,7 @@
 FAKE_SDR_STATE: ok (default) | none (no dongle) | busy (another program has it)
 FAKE_SDR_LOG:   a file each run appends its argv to (JSON, one line per run)
 FAKE_SDR_PEAKS: comma-separated Hz values rtl_power reports as strong carriers
+FAKE_SDR_PIDS:  a file each run appends "<tool> <pid>" to, so tests can check the tool really stopped
 """
 import json
 import math
@@ -18,6 +19,9 @@ state = os.environ.get("FAKE_SDR_STATE", "ok")
 if os.environ.get("FAKE_SDR_LOG"):
     with open(os.environ["FAKE_SDR_LOG"], "a", encoding="utf-8") as f:
         f.write(json.dumps([tool] + args) + "\n")
+if os.environ.get("FAKE_SDR_PIDS"):
+    with open(os.environ["FAKE_SDR_PIDS"], "a", encoding="utf-8") as f:
+        f.write(f"{tool} {os.getpid()}\n")
 err = sys.stderr
 out = sys.stdout.buffer
 
