@@ -2,7 +2,7 @@
   "id": "usb-dongle-holder",
   "title": "USB dongle mast holder",
   "category": "comms",
-  "description": "Sleeve that holds a USB dongle (RTL-SDR, LoRa or Wi-Fi stick) on a pole or mast with two cable ties, near its antenna. Vent slots keep an RTL-SDR from cooking in the sun. Measure your dongle; the defaults suit an RTL-SDR Blog V4.",
+  "description": "Sleeve that holds a USB dongle (RTL-SDR, LoRa or Wi-Fi stick) on a pole or mast with two cable ties, near its antenna. Vent slots keep an RTL-SDR from cooking in the sun. Measure your dongle's width and thickness and set them here; the defaults are a starting point, not a guaranteed fit.",
   "scad": "part.scad",
   "params": {
     "dongle_w": {

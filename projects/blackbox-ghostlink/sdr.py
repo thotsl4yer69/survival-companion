@@ -84,8 +84,10 @@ def uhf_cb_channel(n: int) -> int:
     raise ValueError("UHF CB channels are 1 to 80")
 
 
-CB_NOTES = {5: "emergency", 35: "emergency (repeater input)", 11: "calling", 18: "caravans and campers",
-            10: "four-wheel drive clubs", 40: "road (trucks)", 22: "data only, no voice", 23: "data only, no voice",
+# 5 and 35 (emergency) and 22/23 (data only) are set by the ACMA class licence; 11 (calling) and 40 (road) are the
+# customary uses the licence and radio makers describe; 10 and 18 are common custom only.
+CB_NOTES = {5: "emergency", 35: "emergency (repeater input)", 11: "calling", 18: "caravans (custom)",
+            10: "4WD convoys (custom)", 40: "road (trucks)", 22: "data only, no voice", 23: "data only, no voice",
             61: "reserved", 62: "reserved", 63: "reserved"}
 for _n in list(range(1, 9)) + list(range(41, 49)):
     CB_NOTES.setdefault(_n, "repeater output")
@@ -97,13 +99,13 @@ PRESETS = [
         {"name": "UHF CB 5", "note": "Emergency", "hz": uhf_cb_channel(5), "mode": "nfm"},
         {"name": "UHF CB 35", "note": "Emergency, repeater input", "hz": uhf_cb_channel(35), "mode": "nfm"},
         {"name": "Marine 16", "note": "Distress, safety and calling", "hz": 156_800_000, "mode": "nfm"},
-        {"name": "Marine 67", "note": "Supplementary safety", "hz": 156_375_000, "mode": "nfm"},
+        {"name": "Marine 67", "note": "Safety calls and weather broadcasts", "hz": 156_375_000, "mode": "nfm"},
         {"name": "Air 121.5", "note": "Aviation emergency", "hz": 121_500_000, "mode": "am"},
     ]},
     {"group": "UHF CB", "items": [
         {"name": "UHF CB 40", "note": "Road and trucks", "hz": uhf_cb_channel(40), "mode": "nfm"},
-        {"name": "UHF CB 18", "note": "Caravans and campers", "hz": uhf_cb_channel(18), "mode": "nfm"},
-        {"name": "UHF CB 10", "note": "Four-wheel drive clubs", "hz": uhf_cb_channel(10), "mode": "nfm"},
+        {"name": "UHF CB 18", "note": "Caravans (by custom)", "hz": uhf_cb_channel(18), "mode": "nfm"},
+        {"name": "UHF CB 10", "note": "4WD convoys (by custom)", "hz": uhf_cb_channel(10), "mode": "nfm"},
         {"name": "UHF CB 11", "note": "Calling", "hz": uhf_cb_channel(11), "mode": "nfm"},
     ]},
     {"group": "Air and amateur", "items": [

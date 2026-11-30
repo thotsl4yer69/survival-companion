@@ -1,0 +1,62 @@
+{
+  "id": "door-bar-bracket",
+  "title": "Door bar bracket",
+  "category": "home",
+  "description": "Open-top bracket for a timber bar across an inward-opening door: fit one either side of the frame, drop a 90 x 45 timber in. Modelled on its side so the layers run the way the load does. Print two.",
+  "scad": "part.scad",
+  "params": {
+    "bar_w": {
+      "label": "Timber thickness (into the bracket)",
+      "unit": "mm",
+      "default": 45,
+      "min": 35,
+      "max": 100,
+      "step": 1,
+      "type": "number"
+    },
+    "depth": {
+      "label": "Arm length",
+      "unit": "mm",
+      "default": 60,
+      "min": 40,
+      "max": 100,
+      "step": 5,
+      "type": "number"
+    },
+    "width": {
+      "label": "Bracket width",
+      "unit": "mm",
+      "default": 50,
+      "min": 35,
+      "max": 80,
+      "step": 5,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Wall",
+      "unit": "mm",
+      "default": 8,
+      "min": 6,
+      "max": 12,
+      "step": 0.5,
+      "type": "number"
+    },
+    "screw_d": {
+      "label": "Screw size",
+      "unit": "mm",
+      "default": 4.5,
+      "min": 3.5,
+      "max": 6,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print on its side as modelled: 6 walls, 60% infill. Four 50 mm screws per bracket into the studs, not the plasterboard. A printed bracket is the weak link: it slows a door, it does not stop a determined push."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

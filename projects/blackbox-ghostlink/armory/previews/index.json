@@ -125,6 +125,20 @@
   },
   "source": "075a128f566b67e64e83379f5d56a89a939f57700d759195789484c1222487e3"
  },
+ "door-bar-bracket": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     68.0,
+     100.5,
+     50.0
+    ],
+    "png": "door-bar-bracket.png",
+    "volume_cm3": 89.9
+   }
+  },
+  "source": "6a869e82a054937b22475a60be7380bcf1b3097fe6a9a7db8fe1502966a597f0"
+ },
  "door-wedge": {
   "pieces": {
    "": {
@@ -190,6 +204,20 @@
   },
   "source": "28916bd0cc49704b2b417930d8a81346a7e4ba183e7e7a175a8a35225567cfce"
  },
+ "fishing-float": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     22.0,
+     22.0,
+     54.98
+    ],
+    "png": "fishing-float.png",
+    "volume_cm3": 15.9
+   }
+  },
+  "source": "d44f299142432b0a79ff1363fa022ca24699ca84088e75dc520b0e0d1ba15391"
+ },
  "funnel": {
   "pieces": {
    "": {
@@ -217,6 +245,20 @@
    }
   },
   "source": "39b65b34a80e3a5a163b9f15633f6bf7718d03e431ee9811a88b9ab0d4804be3"
+ },
+ "hand-line-reel": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     110.0,
+     110.0,
+     28.8
+    ],
+    "png": "hand-line-reel.png",
+    "volume_cm3": 140.2
+   }
+  },
+  "source": "05a69448599b6096128256adba59f654735db76cddff9abe72aeddeaf5a7bc4e"
  },
  "hex-key-handle": {
   "pieces": {
@@ -287,6 +329,29 @@
    }
   },
   "source": "533afaa29a96ef8ac5177ddd5e0207df3a8ec49df15b7824cc1e1cd2ce52b8e8"
+ },
+ "netting-kit": {
+  "pieces": {
+   "gauge": {
+    "bbox_mm": [
+     102.0,
+     25.0,
+     3.0
+    ],
+    "png": "netting-kit--gauge.png",
+    "volume_cm3": 7.6
+   },
+   "needle": {
+    "bbox_mm": [
+     170.6,
+     22.0,
+     3.0
+    ],
+    "png": "netting-kit--needle.png",
+    "volume_cm3": 7.8
+   }
+  },
+  "source": "54e257eca4fe8a6f68897c5da97f982bbf8ab55295b669a8591a58e6bcd63709"
  },
  "pill-box": {
   "pieces": {
@@ -467,7 +532,7 @@
     "volume_cm3": 21.0
    }
   },
-  "source": "71f87cb379507eaf617c072b0a34fb36cf17838d8c5daaece57c88f6f8e8e6b9"
+  "source": "a847fb87077e93ea67dee764235158bb2dc35514cb3e648ccdd102226d5b1fe5"
  },
  "wall-hook": {
   "pieces": {

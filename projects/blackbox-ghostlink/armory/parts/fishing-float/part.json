@@ -1,0 +1,44 @@
+{
+  "id": "fishing-float",
+  "title": "Fishing float",
+  "category": "food",
+  "description": "Slip float for hand-line and rod fishing: the line runs through the middle, a stopper knot sets the depth. Printed sealed so it floats.",
+  "scad": "part.scad",
+  "params": {
+    "diameter": {
+      "label": "Body diameter",
+      "unit": "mm",
+      "default": 22,
+      "min": 12,
+      "max": 40,
+      "step": 1,
+      "type": "number"
+    },
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 55,
+      "min": 30,
+      "max": 90,
+      "step": 5,
+      "type": "number"
+    },
+    "hole_d": {
+      "label": "Line hole",
+      "unit": "mm",
+      "default": 1.8,
+      "min": 1,
+      "max": 3,
+      "step": 0.1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print upright with 3 walls, 4 top and bottom layers and 10% infill so the inside stays sealed; it floats on that trapped air. Drop it in a glass of water before you rely on it. Paint the tip bright."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

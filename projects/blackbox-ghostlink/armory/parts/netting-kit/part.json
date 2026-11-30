@@ -1,0 +1,58 @@
+{
+  "id": "netting-kit",
+  "title": "Netting needle and mesh gauge",
+  "category": "food",
+  "description": "Tools for making and mending fishing, bird or garden nets: a netting needle (shuttle) and the gauge that sets the mesh size. Set the stretched mesh you want; the gauge is half of it and the needle is made narrow enough to pass through the meshes.",
+  "scad": "part.scad",
+  "params": {
+    "mesh_mm": {
+      "label": "Stretched mesh size",
+      "unit": "mm",
+      "default": 50,
+      "min": 24,
+      "max": 150,
+      "step": 2,
+      "type": "number"
+    },
+    "length": {
+      "label": "Needle length",
+      "unit": "mm",
+      "default": 170,
+      "min": 120,
+      "max": 210,
+      "step": 5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 3,
+      "min": 2.4,
+      "max": 5,
+      "step": 0.2,
+      "type": "number"
+    }
+  },
+  "variants": [
+    {
+      "id": "needle",
+      "defines": {
+        "part": 0
+      }
+    },
+    {
+      "id": "gauge",
+      "defines": {
+        "part": 1
+      }
+    }
+  ],
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 100% infill: thin and stiff is what you want. Smooth the window edges with fine sandpaper so the twine does not snag."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}
