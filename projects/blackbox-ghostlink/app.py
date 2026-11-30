@@ -50,7 +50,6 @@ RANGE = re.compile(r"bytes=(\d*)-(\d*)")
 SAFE_CTYPE = re.compile(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:\s*;\s*[A-Za-z0-9_-]+=[A-Za-z0-9_.+\-\"]+)*")
 MAX_BODY = 65536
 MAX_DRAIN = 16 * MAX_BODY        # an oversized body up to this size is read and discarded so the client gets the 400
-THINK_BLOCK = re.compile(r"<think>.*?(?:</think>|\Z)", re.S)
 # Words that carry no search meaning in a question ("How do I make water safe to drink?" -> make water safe drink).
 STOPWORDS = frozenset("""a about after again all am an and any are as at be because been before being between both but by
 can could did do does doing down during each few for from further had has have having he her here hers him his how i if
@@ -862,47 +861,12 @@ class Blackbox:
             raise ValueError("Local Ollama model not configured; search works without it")
         if library.is_cloud_model({"name": self.model}):
             raise ValueError("BLACKBOX_OLLAMA_MODEL names an Ollama cloud model; only local models are used")
-        num_predict = library.env_int("BLACKBOX_OLLAMA_NUM_PREDICT", 2048, 64, 32768)
-        num_ctx = library.env_int("BLACKBOX_OLLAMA_NUM_CTX", 8192, 1024, 131072)
-        timeout = library.env_int("BLACKBOX_OLLAMA_TIMEOUT", 600, 10, 7200)
-        think = library.env_think("BLACKBOX_OLLAMA_THINK")
-        context = '\n\n'.join(f'[{d["slug"]}] {d["body"][:1500]}' for d in docs[:4]) or "No matching local references."
-        body = {"model":self.model,"stream":False,
-                "prompt":"You are an offline reference assistant. Only cite the supplied references. "
-                          "State uncertainties; never invent procedures or claim to be emergency services. "
-                          "If not supported by references, say so.\n\nReferences:\n"+context+"\n\nQuestion: "+question,
-                "options":{"temperature":0.2,"num_predict":num_predict,"num_ctx":num_ctx}}
-        if think is not None:
-            body["think"] = think    # only when configured: models without thinking reject the field
-        payload = json.dumps(body).encode()
-        req = urllib.request.Request(self.library.ollama.base+"/api/generate",data=payload,
-                                     headers={"Content-Type":"application/json"})
-        # A loopback target is not automatically proxy-safe; environment proxy
-        # variables can forward the entire private prompt outside the machine.
-        # Explicitly disable proxies AND redirects (which could leave loopback).
-        class RejectRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, request, fp, code, msg, headers, newurl):
-                return None
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirect())
-        with opener.open(req,timeout=timeout) as response:
-            result=json.loads(response.read(4_000_000))
-        if not isinstance(result,dict):
-            raise ValueError("Unexpected reply from the local model")
-        # Thinking models: Ollama returns the reasoning in "thinking"; older builds inline it as <think>...</think>.
-        answer = THINK_BLOCK.sub("", str(result.get("response") or "")).strip()
-        done = str(result.get("done_reason") or "")
-        tokens = result.get("eval_count") if isinstance(result.get("eval_count"), int) else 0
-        out = {"mode":"local-ollama","answer":answer[:8000],"model":self.model,"done_reason":done,"tokens":tokens,
-               "sources":[{"slug":x["slug"],"title":x["title"]} for x in docs],
-               "warning":"Model output is not verified emergency or medical guidance."}
-        if not answer:
-            out["incomplete"] = True
-            out["answer"] = (f"No answer: the model used its whole output budget ({tokens} tokens) reasoning before it "
-                             f"answered. Raise BLACKBOX_OLLAMA_NUM_PREDICT (now {num_predict}) or use a model without "
-                             "a thinking phase." if done == "length" else "No answer: the model returned an empty response.")
-        elif done == "length":
-            out["incomplete"] = True
-            out["answer"] = answer[:8000] + f"\n\n[Cut off at the output limit of {num_predict} tokens.]"
+        # Model answers take the same path as the Ask page: retrieval from the whole library, an answer that must
+        # cite its sources, and the entailment check; anything that fails is withheld and the sources are quoted.
+        out = dict(self.library.ask(question, model=self.model, link=self.link_for))
+        out.setdefault("sources", [])
+        out["warning"] = out.get("safety_warning") or ("Checked against the cited sources, but not emergency or "
+                                                       "medical advice: follow the sources and local emergency services.")
         return out
 
 

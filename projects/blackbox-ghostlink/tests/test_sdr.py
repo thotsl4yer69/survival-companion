@@ -83,6 +83,7 @@ class DetectionTests(unittest.TestCase):
         single = {"Name": "Bulk-In, Interface", "PNPDeviceID": "USB\\VID_0BDA&PID_2832\\9", "Service": "WinUSB", "ConfigManagerErrorCode": 0}
         self.assertTrue(sdr.parse_windows_devices(json.dumps(single))[0]["driver_ok"])
 
+    @unittest.skipIf(os.name == "nt", "sysfs names (1-2:1.0) cannot be files on Windows")
     def test_linux_sysfs(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

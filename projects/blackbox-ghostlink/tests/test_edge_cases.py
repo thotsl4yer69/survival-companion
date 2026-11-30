@@ -1,6 +1,5 @@
 """Validation, privacy and failure-path tests beyond the default API happy path."""
 import json
-import os
 import tempfile
 import threading
 import time
@@ -104,34 +103,37 @@ class HttpEdgeTests(unittest.TestCase):
 
 
 class LocalAssistantTests(unittest.TestCase):
+    """The legacy /api/assistant: model answers take the Ask page's gated path (cited, entailment-checked)."""
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.host=app.Blackbox(Path(self.tmp.name)/'test.sqlite3',model='an-installed-model-only')
 
     def tearDown(self):self.tmp.cleanup()
 
-    def test_model_request_is_loopback_and_response_is_marked_uncertain(self):
-        class Dummy:
-            def __enter__(self):return self
-            def __exit__(self,*args):pass
-            def read(self,n):return json.dumps({'response':'Citation not found; verify locally'}).encode()
-        def fake(request,timeout):
-            self.assertEqual(request.full_url,'http://127.0.0.1:11434/api/generate')
-            data=json.loads(request.data)
-            self.assertEqual(data['model'],'an-installed-model-only')
-            self.assertIn('Only cite',data['prompt'])
-            return Dummy()
-        class Opener:
-            def open(self,request,timeout):return fake(request,timeout)
-        original=urllib.request.build_opener
-        def secure_opener(*handlers):
-            self.assertTrue(any(isinstance(h,urllib.request.ProxyHandler) and not h.proxies for h in handlers))
-            self.assertTrue(any(isinstance(h,urllib.request.HTTPRedirectHandler) and type(h) is not urllib.request.HTTPRedirectHandler for h in handlers))
-            return Opener()
-        with patch('urllib.request.build_opener',side_effect=secure_opener):
+    def test_model_answers_go_through_the_cited_answer_gate(self):
+        seen={}
+        def gated(question,**kw):
+            seen.update(kw,question=question)
+            return {'mode':'model','answer':'Boil it for a minute [1].','sources':[{'n':1,'title':'Water'}],'fully_cited':True}
+        with patch.object(self.host.library,'ask',side_effect=gated):
             result=self.host.assist('water',True)
-        self.assertEqual(result['mode'],'local-ollama')
-        self.assertIn('not verified',result['warning'])
+        self.assertEqual((seen['question'],seen['model']),('water','an-installed-model-only'))
+        self.assertIs(seen['link'].__func__,app.Blackbox.link_for)
+        self.assertEqual(result['mode'],'model')
+        self.assertIn('not emergency or medical advice',result['warning'])
+
+    def test_a_withheld_answer_keeps_its_safety_warning(self):
+        withheld={'mode':'extractive','answer':'quoted lines','sources':[],'safety_warning':'Not entailed: quoting the sources.'}
+        with patch.object(self.host.library,'ask',return_value=withheld):
+            result=self.host.assist('water',True)
+        self.assertEqual((result['mode'],result['warning']),('extractive','Not entailed: quoting the sources.'))
+
+    def test_without_a_model_it_searches_and_cloud_models_are_refused(self):
+        self.assertEqual(self.host.assist('water',False)['mode'],'offline-search')
+        self.host.model=''
+        with self.assertRaises(ValueError):self.host.assist('water',True)
+        self.host.model='kimi-k2.5:cloud'
+        with self.assertRaises(ValueError):self.host.assist('water',True)
 
     def test_numeric_and_utf8_input_bounds(self):
         with self.assertRaises(ValueError):app.safe_number(float('nan'),'charge')
@@ -139,26 +141,12 @@ class LocalAssistantTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.bad_text('\x00','label',10)
 
 class AssistantRegressionTests(unittest.TestCase):
-    """0.4.1: plain questions find documents; thinking models get a budget and an honest result."""
+    """0.4.1: plain questions find documents."""
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.host=app.Blackbox(Path(self.tmp.name)/'test.sqlite3',model='qwen3:4b')
 
     def tearDown(self):self.tmp.cleanup()
-
-    def ask(self,reply,env=None,question='How do I make water safe to drink?'):
-        seen={}
-        class Dummy:
-            def __enter__(self):return self
-            def __exit__(self,*args):pass
-            def read(self,n):return json.dumps(reply).encode()
-        class Opener:
-            def open(self,request,timeout):
-                seen['body']=json.loads(request.data);seen['timeout']=timeout;seen['url']=request.full_url
-                return Dummy()
-        with patch.dict(os.environ,env or {},clear=False),patch('urllib.request.build_opener',return_value=Opener()):
-            result=self.host.assist(question,True)
-        return result,seen
 
     def test_plain_question_finds_the_water_document(self):
         for fts in (True,False):
@@ -172,53 +160,6 @@ class AssistantRegressionTests(unittest.TestCase):
     def test_stopword_only_and_long_questions(self):
         self.assertIsInstance(self.host.store.search_knowledge('how to'),list)
         self.host.store.search_knowledge('water '*80)           # assist() allows 500 characters; search must too
-
-    def test_default_request(self):
-        result,seen=self.ask({'response':'Boil it [01-water]','done_reason':'stop','eval_count':12})
-        self.assertEqual(seen['url'],'http://127.0.0.1:11434/api/generate')
-        self.assertEqual(seen['body']['options']['num_predict'],2048)
-        self.assertEqual(seen['body']['options']['num_ctx'],8192)
-        self.assertNotIn('think',seen['body'])
-        self.assertEqual(seen['timeout'],600)
-        self.assertLessEqual(seen['body']['prompt'].count('\n['),4)
-        self.assertIn('[01-water]',seen['body']['prompt'])
-        self.assertEqual(result['answer'],'Boil it [01-water]')
-        self.assertNotIn('incomplete',result)
-        self.assertEqual(result['tokens'],12)
-
-    def test_settings_from_environment(self):
-        env={'BLACKBOX_OLLAMA_NUM_PREDICT':'777','BLACKBOX_OLLAMA_NUM_CTX':'4096',
-             'BLACKBOX_OLLAMA_TIMEOUT':'42','BLACKBOX_OLLAMA_THINK':'false'}
-        _,seen=self.ask({'response':'ok','done_reason':'stop'},env)
-        self.assertEqual((seen['body']['options']['num_predict'],seen['body']['options']['num_ctx']),(777,4096))
-        self.assertEqual(seen['timeout'],42)
-        self.assertIs(seen['body']['think'],False)
-        _,seen=self.ask({'response':'ok'},{'BLACKBOX_OLLAMA_THINK':'high'})
-        self.assertEqual(seen['body']['think'],'high')
-
-    def test_invalid_settings_are_rejected(self):
-        for env in ({'BLACKBOX_OLLAMA_NUM_PREDICT':'lots'},{'BLACKBOX_OLLAMA_NUM_PREDICT':'5'},
-                    {'BLACKBOX_OLLAMA_TIMEOUT':'0'},{'BLACKBOX_OLLAMA_THINK':'maybe'}):
-            with self.subTest(env=env),self.assertRaises(ValueError):
-                self.ask({'response':'unused'},env)
-
-    def test_budget_spent_thinking_is_reported_not_blank(self):
-        result,_=self.ask({'response':'','thinking':'Hmm. '*300,'done_reason':'length','eval_count':2048})
-        self.assertTrue(result['incomplete'])
-        self.assertIn('BLACKBOX_OLLAMA_NUM_PREDICT',result['answer'])
-        self.assertIn('2048',result['answer'])
-
-    def test_inline_think_block_is_removed(self):
-        result,_=self.ask({'response':'<think>long reasoning</think>\nBoil for one minute [01-water].','done_reason':'stop'})
-        self.assertEqual(result['answer'],'Boil for one minute [01-water].')
-        result,_=self.ask({'response':'<think>never closed','done_reason':'length','eval_count':9})
-        self.assertTrue(result['incomplete'])
-
-    def test_cut_off_answer_is_marked(self):
-        result,_=self.ask({'response':'Boil for','done_reason':'length','eval_count':2048})
-        self.assertTrue(result['incomplete'])
-        self.assertTrue(result['answer'].startswith('Boil for'))
-        self.assertIn('Cut off',result['answer'])
 
 
 class OversizedBodyTests(unittest.TestCase):
