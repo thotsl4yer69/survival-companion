@@ -283,7 +283,7 @@ $('#doc-filter').addEventListener('submit',e=>{e.preventDefault();loadDocs(true)
 $('#doc-more').addEventListener('click',()=>loadDocs(false));
 // ---- two-phase Ask: the quoted answer at once, then (optionally) the model's answer from the same sources
 const ask={seq:0,job:null,poll:null,tick:null,started:0,model:'',phase:'',tokens:0,question:''};
-const PHASES={queued:'Waiting for a free answer slot',searching:'Reading the sources',loading:'Loading the model and reading the sources',thinking:'Reasoning over the sources',writing:'Writing the answer'};
+const PHASES={queued:'Waiting for a free answer slot',searching:'Reading the sources',loading:'Loading the model and reading the sources',thinking:'Reasoning over the sources',writing:'Writing the answer',verifying:'Checking every sentence against its source'};
 function fmtElapsed(sec){sec=Math.max(0,Math.floor(sec));return Math.floor(sec/60)+':'+String(sec%60).padStart(2,'0');}
 function fmtDuration(ms){const sec=Math.round(Number(ms)/1000);return sec<60?sec+' s':Math.floor(sec/60)+' min '+(sec%60)+' s';}
 function lastModelMs(model){return Number((stored('blackbox_model_ms',{})||{})[model])||0;}
@@ -334,7 +334,7 @@ async function startModel(seq){
     let view;
     try{view=await api('ask/jobs/'+encodeURIComponent(job.id));}catch(err){view={state:'error',error:err.message};}
     if(seq!==ask.seq)return;
-    ask.phase=view.phase||ask.phase;ask.tokens=view.tokens||0;
+    ask.phase=view.phase||ask.phase;ask.tokens=view.tokens||ask.tokens;
     if(view.model&&view.model!==ask.model){ask.model=view.model;paintRunning();}
     if(view.state==='queued'||view.state==='running'){updateRunning();ask.poll=setTimeout(poll,1000);return;}
     finishAsk(view);

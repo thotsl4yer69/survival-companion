@@ -339,8 +339,8 @@ class StreamingTests(FakeServiceCase):
         for u in phases:
             if not order or order[-1] != u["phase"]:
                 order.append(u["phase"])
-        self.assertEqual(order, ["searching", "loading", "thinking", "writing"])
-        self.assertGreater(phases[-1]["tokens"], 3)
+        self.assertEqual(order, ["searching", "loading", "thinking", "writing", "verifying"])
+        self.assertGreater([u for u in phases if u["phase"] == "writing"][-1]["tokens"], 3)
         self.assertGreater(streamed["generation"]["thinking_chars"], 10)
 
     def test_chunked_stream_like_the_real_ollama(self):

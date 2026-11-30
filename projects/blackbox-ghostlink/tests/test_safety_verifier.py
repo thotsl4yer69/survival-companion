@@ -45,6 +45,21 @@ class CancellationRegression(unittest.TestCase):
         self.assertIsNone(view["result"])
 
 
+def _live_model_available():
+    """The live tests need the real local Ollama with the answer model; elsewhere they are skipped."""
+    import json
+    import urllib.request
+    url = os.environ.get("BLACKBOX_TEST_OLLAMA_URL", "http://127.0.0.1:11434")
+    model = os.environ.get("BLACKBOX_TEST_MODEL", "qwen3:4b-instruct-2507-q4_K_M")
+    try:
+        with urllib.request.urlopen(url + "/api/tags", timeout=2) as r:
+            names = {m.get("name") for m in json.load(r).get("models", [])}
+    except (OSError, ValueError):
+        return False
+    return model in names
+
+
+@unittest.skipUnless(_live_model_available(), "needs the local Ollama with the answer model (BLACKBOX_TEST_MODEL)")
 class LiveEntailmentRegression(unittest.TestCase):
     def test_legacy_assistant_uses_the_same_gated_answer_path(self):
         import app

@@ -151,6 +151,8 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
     aborted = 0             # streamed replies the client hung up on (what makes the real Ollama stop)
     chunked = False         # HTTP/1.1 chunked transfer, as the real Ollama streams
     chats: list = []
+    verifies: list = []     # entailment-check requests (format schema); kept apart from the answer requests
+    verdict = "entailed"    # what the verifier says about every claim
     models = [{"name": "qwen3:4b", "size": 2500000000, "details": {"family": "qwen3"}},
               {"name": "all-minilm:22m", "size": 46000000, "details": {"family": "bert"}}]
 
@@ -183,6 +185,14 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
                 return [t.count("boil") + 0.1, t.count("bleach") + 0.1, t.count("fire") + 0.1]
             return self._json(200, {"embeddings": [vec(x) for x in body["input"]]})
         if self.path == "/api/chat":
+            if isinstance(body.get("format"), dict):
+                FakeOllama.verifies.append(body)
+                items = json.loads(body["messages"][-1]["content"])
+                content = json.dumps({"results": [{"id": it["id"], "label": FakeOllama.verdict} for it in items]})
+                if body.get("stream"):
+                    return self._stream(content, thinking="")
+                return self._json(200, {"message": {"role": "assistant", "content": content}, "done": True,
+                                        "done_reason": "stop", "eval_count": 10, "prompt_eval_count": 100})
             FakeOllama.chats.append(body)
             if FakeOllama.reject_think and "think" in body:
                 return self._json(400, {"error": f'"{body["model"]}" does not support thinking'})
@@ -196,10 +206,12 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
 
-    def _stream(self):
+    def _stream(self, reply=None, thinking=None):
         """NDJSON like Ollama's stream=true: thinking chunks, then the answer a few words at a time."""
-        pieces = [{"thinking": w + " "} for w in FakeOllama.thinking.split()]
-        words = FakeOllama.reply.split(" ")
+        reply = FakeOllama.reply if reply is None else reply
+        thinking = FakeOllama.thinking if thinking is None else thinking
+        pieces = [{"thinking": w + " "} for w in thinking.split()]
+        words = reply.split(" ")
         pieces += [{"content": " ".join(words[i:i + 3]) + (" " if i + 3 < len(words) else "")}
                    for i in range(0, len(words), 3)]
         chunked = FakeOllama.chunked
@@ -464,6 +476,8 @@ class FakeServiceCase(unittest.TestCase):
         FakeOllama.aborted = 0
         FakeOllama.chunked = False
         FakeOllama.chats = []
+        FakeOllama.verifies = []
+        FakeOllama.verdict = "entailed"
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -543,12 +557,21 @@ class LibraryTests(FakeServiceCase):
         self.assertEqual(r["mode"], "model")
         self.assertNotIn(library.NOT_COVERED, r["answer"])
 
-    def test_invalid_reference_removed(self):
+    def test_invalid_reference_withholds_the_answer(self):
+        # A citation to a source that does not exist fails the answer gate: the passages are quoted instead.
         FakeOllama.reply = "Boil water for 1 minute [1]. Iodine works on everything [9]."
         r = self.lib().ask("How do I kill Giardia in water?")
-        self.assertEqual(r["mode"], "model")
-        self.assertEqual(r["checks"]["invalid_refs"], 1)
-        self.assertNotIn("[9]", r["answer"])
+        self.assertEqual(r["mode"], "extractive")
+        self.assertIn("safety_warning", r)
+        self.assertTrue(any("missing a valid citation" in n for n in r["notes"]), r["notes"])
+
+    def test_answer_the_verifier_does_not_entail_is_withheld(self):
+        FakeOllama.verdict = "contradicted"
+        r = self.lib().ask("How do I kill Giardia in water?")
+        self.assertEqual(r["mode"], "extractive")
+        self.assertTrue(any("not entailed" in n for n in r["notes"]), r["notes"])
+        self.assertEqual(len(FakeOllama.verifies), 1)
+        self.assertIs(FakeOllama.verifies[0]["think"], False)
 
     def test_think_flag_retry(self):
         FakeOllama.reject_think = True
@@ -792,12 +815,11 @@ class ReviewFixTests(FakeServiceCase):
             self.assertEqual(r["mode"], "extractive", reply)
             self.assertTrue(any("numbers that are not in its sources" in n for n in r["notes"]), r["notes"])
 
-    def test_partly_cited_answers_are_marked(self):
+    def test_partly_cited_answers_are_withheld(self):
+        # Every sentence must carry a citation the verifier accepts; otherwise the sources are quoted instead.
         r = self.ask("Boil water at a rolling boil for 1 minute to kill Giardia [1]. Keep the pot covered while it cools.")
-        self.assertEqual(r["mode"], "model")
-        self.assertFalse(r["fully_cited"])
-        self.assertIn("uncited", r["sentences"][1]["flags"])
-        self.assertTrue(any("marked" in n for n in r["notes"]))
+        self.assertEqual(r["mode"], "extractive")
+        self.assertIn("safety_warning", r)
 
     def test_mostly_uncited_and_empty_answers_fall_back_with_a_reason(self):
         r = self.ask("Boil the water [1]. Use a clean pot for this. Cover it while cooling. Store it in a cool place.")
