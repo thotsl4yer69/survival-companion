@@ -39,6 +39,16 @@ jobs:
         run: python -m pip install 'Pillow>=11,<13'
       - name: Source integrity (SHA256SUMS; also proves the checkout kept LF on Windows)
         run: python tools/verify_integrity.py
+      - name: Build and verify the complete release archive
+        shell: bash
+        run: |
+          python tools/package_release.py "$RUNNER_TEMP/blackbox.zip"
+          python -m zipfile -e "$RUNNER_TEMP/blackbox.zip" "$RUNNER_TEMP/blackbox-release"
+          cd "$RUNNER_TEMP/blackbox-release/blackbox_ghostlink"
+          python tools/verify_integrity.py
+      - name: Cold staged Linux installation and HTTP smoke test
+        if: runner.os == 'Linux'
+        run: python -m unittest tests.test_deployment_integrity.ColdInstallTests -v
       - name: Released files changed since the v0.4.0 ZIP (report)
         shell: bash
         run: |

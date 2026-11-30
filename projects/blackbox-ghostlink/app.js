@@ -21,8 +21,9 @@ function notice(message) {
 function authenticatedHeaders(extra={}) {
   return {...extra, ...(token ? {'Authorization':'Bearer ' + token} : {})};
 }
-async function api(path, method='GET', payload=null) {
+async function api(path, method='GET', payload=null, signal=undefined) {
   const options = {method, headers:authenticatedHeaders(payload===null ? {} : {'Content-Type':'application/json'})};
+  if(signal)options.signal=signal;
   if(payload!==null) options.body = JSON.stringify(payload);
   let response;
   try { response = await fetch('/api/' + path, options); }
@@ -97,7 +98,7 @@ function renderStatus(){
   $('#radio-mini').textContent='Radio '+radioWord.toLowerCase();
   $('#radio-state').textContent='Radio '+radioWord.toLowerCase();
   $('#radio-state').className='chip '+(s.radio.state==='serial-connected-not-range-tested'?'warn':'error');
-  $('#api-state').textContent='Running offline';
+  $('#api-state').textContent='Connected';
   $('#api-state').className='chip';
   $('#version-label').textContent='v'+s.version;
   $('#footerclock').textContent='Up '+Math.floor(s.uptime_seconds/60)+' min';
@@ -192,11 +193,12 @@ function renderKnowledge(){
 const FLAG_TEXT={'weak-support':'Weak match with the cited source','uncited':'No citation for this sentence','invalid-citation':'Cited a source that does not exist'};
 function flagText(f){return f.startsWith('number-not-in-source:')?'Number not found in the cited source: '+f.split(':')[1]:(FLAG_TEXT[f]||f);}
 function citeLinks(refs){return (refs||[]).map(r=>`<a class="cite" href="#src-${Number(r)}" data-cite="${Number(r)}" aria-label="Source ${Number(r)}">${Number(r)}</a>`).join('');}
-function sourceItem(s){
+function sourceItem(s,verbatim=false){
   const where=[s.source,s.heading&&s.heading!==s.title?s.heading:'',s.page?'page '+s.page:''].filter(Boolean).join(', ');
   const open=s.url?`<a class="btn slim" href="${clean(s.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:(s.ref&&s.ref.kind==='local'?`<button class="btn slim" type="button" data-doc="${clean(s.ref.slug)}">Read note</button>`:'');
   const text=String(s.text||''),cut=text.length>900;
-  return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small><div class="md">${md(cut?text.slice(0,900).replace(/\s+\S*$/,'')+' …':text)}</div><div class="actions">${open}</div></li>`;
+  const passage=verbatim?`<pre class="verbatim-source">${clean(text)}</pre>`:`<div class="md">${md(cut?text.slice(0,900).replace(/\s+\S*$/,'')+' …':text)}</div>`;
+  return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small>${passage}<div class="actions">${open}</div></li>`;
 }
 function showAnswer(data,opts={}){
   const heads={model:`Answer written by <span class="model">${clean(data.model||'the local model')}</span>${data.fully_cited?', every sentence cited':'; check the marked lines against their sources'}`,
@@ -215,10 +217,11 @@ function showAnswer(data,opts={}){
   const cited=new Set((data.sentences||[]).flatMap(s=>s.refs||[]).map(Number));
   const all=data.sources||[],top=all.filter(s=>cited.has(Number(s.n)));
   const primary=top.length?top:all,extra=top.length?all.filter(s=>!cited.has(Number(s.n))):[];
-  let html=`<div class="answer"><h4>${heads[data.mode]||'Answer'}</h4>${body}${notes}<div class="meta">${clean(meta.join(', '))}</div></div>`;
+  const safety=data.safety_warning?`<div class="safety-warning" role="alert"><strong>Safety warning</strong><p>${clean(data.safety_warning)}</p><p>Read the complete source passages below before acting.</p></div>`:'';
+  let html=safety+`<div class="answer"><h4>${heads[data.mode]||'Answer'}</h4>${body}${notes}<div class="meta">${clean(meta.join(', '))}</div></div>`;
   if(opts.progress)html+='<div id="ask-progress" class="askprogress" role="status" aria-live="polite"></div>';
-  if(primary.length)html+=`<ol class="sources">${primary.map(sourceItem).join('')}</ol>`;
-  if(extra.length)html+=`<details class="moresrc"><summary>${extra.length} more passage${extra.length===1?'':'s'} searched, not cited</summary><ol class="sources">${extra.map(sourceItem).join('')}</ol></details>`;
+  if(primary.length)html+=`<ol class="sources">${(data.safety_warning?all:primary).map(s=>sourceItem(s,!!data.safety_warning)).join('')}</ol>`;
+  if(extra.length&&!data.safety_warning)html+=`<details class="moresrc"><summary>${extra.length} more passage${extra.length===1?'':'s'} searched, not cited</summary><ol class="sources">${extra.map(s=>sourceItem(s)).join('')}</ol></details>`;
   $('#knowledge-results').innerHTML=html+`<p class="muted micro">${clean(data.warning||'')}</p>`;
 }
 // ---- Guides: the library by topic, and every document A to Z
@@ -252,11 +255,13 @@ async function openTopic(id){
     ${g.notes.map(n=>`<div class="inline-note">${clean(n)}</div>`).join('')}`;
 }
 async function loadDocs(reset){
-  const d=guides.docs;if(d.loading)return;
+  const d=guides.docs;if(d.loading){if(reset)d.pending=true;return;}
+  const query=d.q,source=d.source;
   if(reset){d.offset=0;$('#doc-list').innerHTML='';}
   d.loading=true;$('#doc-more').disabled=true;
   try{
-    const r=await api(`documents?q=${encodeURIComponent(d.q)}&source=${encodeURIComponent(d.source)}&offset=${d.offset}`);
+    const r=await api(`documents?q=${encodeURIComponent(query)}&source=${encodeURIComponent(source)}&offset=${d.offset}`);
+    if(query!==d.q||source!==d.source){d.pending=true;return;}
     if(!r.index){$('#doc-count').textContent='';$('#doc-list').innerHTML=`<li>${empty('The document index is not built on this Vault yet. On the Forge PC run: forge index <Vault>.')}</li>`;$('#doc-more').hidden=true;return;}
     if(!guides.loadedSources){
       $('#doc-source').innerHTML='<option value="">All collections</option>'+r.sources.map(s=>`<option value="${clean(s.source)}">${clean(s.title)} (${Number(s.documents).toLocaleString()})</option>`).join('');
@@ -267,7 +272,7 @@ async function loadDocs(reset){
     $('#doc-list').insertAdjacentHTML('beforeend',r.items.map(x=>`<li>${x.url?`<a href="${clean(x.url)}" target="_blank" rel="noopener noreferrer">${clean(x.title)}</a>`:`<span>${clean(x.title)}</span>`}<small>${clean(x.source)}${x.pages?`, ${x.pages} pages`:''}</small></li>`).join('')||(reset?`<li>${empty('No documents match. Try fewer words.')}</li>`:''));
     $('#doc-more').hidden=d.offset>=r.total;
   }catch(err){notice(err.message);}
-  finally{d.loading=false;$('#doc-more').disabled=false;}
+  finally{d.loading=false;$('#doc-more').disabled=false;if(d.pending){d.pending=false;loadDocs(true);}}
 }
 let docTimer=null;
 $('#doc-filter').addEventListener('input',e=>{
@@ -307,6 +312,7 @@ async function cancelAsk(){
 function finishAsk(view){
   stopTimers();ask.job=null;
   const r=view.result;
+  if(r&&r.safety_warning){showAnswer(r);return;}
   if(view.state==='done'&&r&&r.mode==='model'){
     if(r.generation&&r.generation.ms){const m=stored('blackbox_model_ms',{})||{};m[r.model]=r.generation.ms;store('blackbox_model_ms',m);}
     showAnswer(r);renderModelSpeed();return;
@@ -384,7 +390,7 @@ function renderQuickNote(){
   const lib=[books.length?`${books.length} ZIM file${books.length===1?'':'s'}`:'',d.present?`${d.documents} documents`:''].filter(Boolean).join(' and ');
   $('#quick-ask-note').textContent=(lib?`Searches ${lib} on the Vault, plus your local notes. `:'Searches your local notes (no Vault library is running). ')+
     (model?`A quoted answer comes back in seconds, then ${model} writes a fuller one from the same sources.`:
-      o.chat_model?'A quoted answer comes back in seconds. Written answers are off (choose a model on the Ask page).':'A quoted answer comes back in seconds, with its sources.')+' Nothing leaves this machine.';
+      o.chat_model?'A quoted answer comes back in seconds. Written answers are off (choose a model on the Ask page).':'A quoted answer comes back in seconds, with its sources.')+' Requests go to the configured library and model services, which may be on another local-network device.';
 }
 async function refreshLibrary(){
   try{state.library=await api('library/status');renderLibrary();}catch(err){$('#library-chip').textContent='Library not answering';$('#library-chip').className='chip error';}
@@ -482,6 +488,7 @@ function renderNotes(){
 }
 function renderWaypoints(){
   const points=state.waypoints;
+  if(mapModule)mapModule.setWaypoints(points);
   $('#waypoint-list').innerHTML=points.length?points.map(p=>record(p.name,`${Number(p.latitude).toFixed(6)}, ${Number(p.longitude).toFixed(6)}${p.notes?'\n'+p.notes:''}`,tag(p.category),button('Delete','delete-waypoints',p.id))).join(''):empty('No waypoints recorded.');
   if(!points.length){$('#point-plot').innerHTML='<div class="muted">No coordinates to plot.</div>';$('#tile-map-section').hidden=true;return;}
   const lat=points.map(p=>Number(p.latitude)), lon=points.map(p=>Number(p.longitude));
@@ -499,7 +506,6 @@ function renderWaypoints(){
     if(tileZoom===null)tileZoom=Math.min(Math.max(12,state.status.maps.min_zoom),state.status.maps.max_zoom);
     // Runs after this tab becomes visible (hidden maps have no width).
     if($('#navigation').classList.contains('active'))renderOfflineTiles();
-    if(mapModule)mapModule.setWaypoints(state.waypoints);
   }
 }
 function project(lat,lon,z){
@@ -584,17 +590,59 @@ function renderTelemetry(){
 function renderEvents(){
   $('#event-list').innerHTML=state.events.length?state.events.map(e=>record(e.source,e.detail,`<small>${clean(e.created)}</small>`)).join(''):empty('No system events recorded.');
 }
-async function refresh(){
-  try{
-    state.status=await api('status'); renderStatus();
-    const keys=['supplies','messages','knowledge','notes','waypoints','telemetry','events','checklist'];
-    const results=await Promise.all(keys.map(k=>api(k)));
-    keys.forEach((k,i)=>state[k]=results[i]);
-    renderSupplies();renderMessages();renderKnowledge();renderNotes();renderWaypoints();renderTelemetry();renderEvents();renderChecklist();
-    renderAttention();renderRecent();
-    refreshLibrary();
-  }catch(err){notice(err.message);}
+const freshness={last:null,seq:0,controller:null,state:'checking'};
+const FRESHNESS_TTL_MS=60000,REFRESH_INTERVAL_MS=30000,REFRESH_TIMEOUT_MS=12000;
+function paintFreshness(status){
+  freshness.state=status;
+  const el=$('#freshness');el.dataset.state=status;
+  const when=freshness.last?new Date(freshness.last).toLocaleString():'never';
+  el.textContent=(status==='fresh'?'Current':status==='checking'?'Checking':status==='stale'?'Stale':'Unavailable')+' · last updated: '+when;
 }
+function clearSnapshot(status){
+  state.status=null;state.library=null;
+  for(const key of ['supplies','messages','knowledge','notes','waypoints','telemetry','events','checklist'])state[key]=[];
+  if(mapModule)mapModule.setWaypoints([]);
+  tileRequestGeneration++;
+  tileObjectURLs.forEach(url=>URL.revokeObjectURL(url));tileObjectURLs=[];
+  $('#tile-map').innerHTML='';$('#tile-map-section').hidden=true;
+  for(const id of ['supply-list','message-list','knowledge-list','note-list','waypoint-list','telemetry-list','event-list','readiness-list','recent-notes','recent-waypoints','components','library-list'])
+    $('#'+id).innerHTML=empty('Unavailable: refresh to retrieve current data.');
+  $('#point-plot').innerHTML=empty('Waypoints unavailable.');
+  for(const id of ['m-service','m-radio','m-supplies','m-low','m-queued','m-review'])$('#'+id).textContent='—';
+  $('#m-radio-caption').textContent='Status unavailable';
+  $('#radio-mini').textContent='Radio unknown';$('#radio-state').textContent='Radio unknown';
+  $('#radio-state').className='chip error';$('#api-state').textContent='Data unavailable';$('#api-state').className='chip error';
+  $('#library-chip').textContent='Library status unavailable';$('#library-chip').className='chip error';
+  $('#system-status').textContent='Status unavailable';
+  $('#readiness').dataset.level='checking';$('#readiness-word').textContent='Unknown';
+  $('#attention-count').textContent='Current records and service status are unavailable.';
+  $('#attention-list').innerHTML='';
+  paintFreshness(status);
+}
+async function refresh(){
+  const seq=++freshness.seq;
+  if(freshness.controller)freshness.controller.abort();
+  const controller=new AbortController();freshness.controller=controller;
+  const timer=setTimeout(()=>controller.abort(),REFRESH_TIMEOUT_MS);
+  paintFreshness('checking');
+  try{
+    const keys=['supplies','messages','knowledge','notes','waypoints','telemetry','events','checklist'];
+    const results=await Promise.all(['status',...keys,'library/status'].map(k=>api(k,'GET',null,controller.signal)));
+    if(seq!==freshness.seq)return false;
+    state.status=results[0];keys.forEach((k,i)=>state[k]=results[i+1]);state.library=results[results.length-1];
+    renderStatus();renderSupplies();renderMessages();renderKnowledge();renderNotes();renderWaypoints();renderTelemetry();renderEvents();renderChecklist();
+    renderLibrary();renderAttention();renderRecent();
+    freshness.last=Date.now();paintFreshness('fresh');return true;
+  }catch(err){
+    controller.abort();
+    if(seq!==freshness.seq)return false;
+    clearSnapshot('error');notice('Refresh failed; displayed records were cleared. '+err.message);return false;
+  }finally{clearTimeout(timer);if(seq===freshness.seq)freshness.controller=null;}
+}
+setInterval(()=>{if(freshness.last&&Date.now()-freshness.last>FRESHNESS_TTL_MS&&freshness.state!=='stale'){
+  ++freshness.seq;if(freshness.controller)freshness.controller.abort();freshness.controller=null;clearSnapshot('stale');
+}},5000);
+setInterval(()=>{if($('#auth-gate').hidden)refresh();},REFRESH_INTERVAL_MS);
 async function action(path,method='POST',payload=null){
   const res=await api(path,method,payload);await refresh();return res;
 }

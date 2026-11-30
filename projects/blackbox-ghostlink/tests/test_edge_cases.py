@@ -20,7 +20,7 @@ class HttpEdgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory()
-        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3',token='123456789012345678901234567890',node_key='node12345678')
+        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3',token='123456789012345678901234567890')
         cls.server=app.Server(('127.0.0.1',0),cls.host)
         cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True);cls.thread.start()
         cls.base='http://127.0.0.1:'+str(cls.server.server_address[1])

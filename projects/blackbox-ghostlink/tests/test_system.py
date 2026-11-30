@@ -22,7 +22,7 @@ class HttpTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory()
-        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3', token='local-test-access-token-1234567', node_key='separate-sensor-token-12345')
+        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3', token='local-test-access-token-1234567')
         cls.server=app.Server(('127.0.0.1',0),cls.host)
         cls.port=cls.server.server_address[1]
         cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True)
@@ -149,13 +149,8 @@ class HttpTests(unittest.TestCase):
     def test_24_telemetry_token_missing(self):
         self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'a','values':{'uptime_s':1}},token=False)[0],401)
 
-    def test_25_telemetry_uses_separate_key(self):
-        self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'a','values':{'uptime_s':1}},token=False,node=True)[0],201)
-        self.assertTrue(any(x['node_id']=='a' for x in self.request('/api/telemetry')[1]))
-
-    def test_26_telemetry_input_validation(self):
-        self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'../../x','values':{'a':1}},token=False,node=True)[0],400)
-        self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'x','values':{'temp':float('inf')}},token=False,node=True)[0],400)
+    def test_25_retired_key_cannot_submit_over_http(self):
+        self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'a','values':{'uptime_s':1}},token=False,node=True)[0],401)
 
     def test_27_telemetry_cannot_use_bearer(self):
         self.assertEqual(self.request('/api/telemetry','POST',{'node_id':'x','values':{'a':1}},token=True,node=False)[0],401)
@@ -347,7 +342,7 @@ class UnitTests(unittest.TestCase):
         with self.assertRaises(ValueError):app.safe_date('2026-02-30')
 
     def test_43_telemetry_not_enabled_by_default(self):
-        self.assertFalse(self.host.node_key)
+        self.assertFalse(self.host.node_registry)
 
     def test_44_ensure_no_debug_mock_records(self):
         self.assertEqual(self.host.store.query('SELECT * FROM supplies'),[])

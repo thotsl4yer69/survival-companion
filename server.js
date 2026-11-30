@@ -5,14 +5,20 @@
  * Provides simulated hardware interfaces and boot sequence.
  */
 
-import express from 'express';
-import cors from 'cors';
-import { fileURLToPath } from 'url';
-import { dirname, join } from 'path';
-import fs from 'fs';
-import yaml from 'js-yaml';
-import crypto from 'crypto';
-import { getSensorData } from './check_sensors.js';
+// This obsolete development server has unauthenticated network routes and is
+// retained solely as historical source. It is not part of the Ghostlink runtime.
+// Fail before loading dependencies or initializing hardware, with no override.
+console.error('LEGACY_SERVER_DISABLED: This development server is retired. Use the BLACKBOX Ghostlink launcher.');
+process.exit(1);
+
+const {default: express} = await import('express');
+const {default: cors} = await import('cors');
+const {fileURLToPath} = await import('url');
+const {dirname, join} = await import('path');
+const {default: fs} = await import('fs');
+const {default: yaml} = await import('js-yaml');
+const {default: crypto} = await import('crypto');
+const {getSensorData} = await import('./check_sensors.js');
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);

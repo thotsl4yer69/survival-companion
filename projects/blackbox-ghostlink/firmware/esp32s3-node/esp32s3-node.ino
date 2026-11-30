@@ -6,6 +6,10 @@
 */
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+#include <Preferences.h>
+#include <sodium.h>
+#include <time.h>
 #include "secrets.h"
 
 #ifndef BLACKBOX_WIFI_SSID
@@ -30,7 +34,9 @@ void connectWifi() {
 
 void postTelemetry() {
   if (WiFi.status() != WL_CONNECTED) return;
-  WiFiClient client;
+  if (time(nullptr) < 1700000000) return;  // TLS requires a clock (RTC or local NTP).
+  WiFiClientSecure client;
+  client.setCACert(BLACKBOX_CA);
   HTTPClient http;
   if (!http.begin(client, BLACKBOX_SERVER_URL)) {
     Serial.println("HTTP init failed");
@@ -40,11 +46,33 @@ void postTelemetry() {
   http.setTimeout(5000);
   http.setReuse(false);
   http.addHeader("Content-Type", "application/json");
-  http.addHeader("X-Node-Key", BLACKBOX_NODE_KEY);
+  Preferences prefs;
+  if (!prefs.begin("bb-telemetry", false)) return;
+  uint64_t seq = prefs.getULong64("seq", 0) + 1;
+  bool saved = seq > 0 && prefs.putULong64("seq", seq) == sizeof(seq);
+  prefs.end();
+  if (!saved) return;
   String payload = String("{\"node_id\":\"") + BLACKBOX_NODE_ID +
-    "\",\"values\":{\"uptime_s\":" + String(millis()/1000) +
+    "\",\"seq\":" + String((unsigned long long)seq) + ",\"values\":{\"uptime_s\":" + String(millis()/1000) +
     ",\"wifi_rssi_dbm\":" + String(WiFi.RSSI()) +
     ",\"heap_free_bytes\":" + String(ESP.getFreeHeap()) + "}}";
+  uint8_t seed[crypto_sign_SEEDBYTES], secretKey[crypto_sign_SECRETKEYBYTES], publicKey[crypto_sign_PUBLICKEYBYTES];
+  if (sodium_hex2bin(seed, sizeof(seed), BLACKBOX_SEED_HEX, strlen(BLACKBOX_SEED_HEX),
+                     nullptr, nullptr, nullptr) != 0) return;
+  crypto_sign_seed_keypair(publicKey, secretKey, seed);
+  constexpr char domain[] = "BLACKBOX/telemetry/v1";  // Include its NUL terminator in the signature.
+  uint8_t message[512], signature[crypto_sign_BYTES];
+  size_t size = sizeof(domain) + payload.length();
+  if (size > sizeof(message)) return;
+  memcpy(message, domain, sizeof(domain));
+  memcpy(message + sizeof(domain), payload.c_str(), payload.length());
+  int signedOk = crypto_sign_detached(signature, nullptr, message, size, secretKey);
+  sodium_memzero(seed, sizeof(seed));
+  sodium_memzero(secretKey, sizeof(secretKey));
+  if (signedOk != 0) return;
+  char hex[2 * crypto_sign_BYTES + 1];
+  sodium_bin2hex(hex, sizeof(hex), signature, sizeof(signature));
+  http.addHeader("X-Node-Signature", hex);
   const int result = http.POST(payload);
   Serial.print("BLACKBOX HTTP: "); Serial.println(result);
   http.end();
@@ -54,6 +82,8 @@ void setup() {
   Serial.begin(115200);
   delay(500);
   connectWifi();
+  configTime(0, 0, BLACKBOX_LAN_CLOCK);
+  if (sodium_init() < 0) ESP.restart();
   // Report at startup only if network is accessible.
   postTelemetry();
   lastPost = millis();

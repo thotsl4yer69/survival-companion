@@ -228,15 +228,17 @@ def _extract_zst(path: Path, dest: Path) -> None:
 
 
 def unpack(vault: Vault, rel: str, rec: dict, cache: Path, into: Optional[Path] = None) -> Path:
-    """Verify a runtime archive against vault.json once, then unpack it into the cache (idempotent)."""
+    """Rebuild the executable cache from the verified archive on every launch.
+
+    A writable cache marker is not an integrity boundary: its contents and the
+    binaries can both be changed after the previous launch.
+    """
     archive = vault.path(rel)
     if not archive.is_file() or archive.stat().st_size != rec["size"]:
         raise LaunchError(f"{rel} is missing or the wrong size; run `forge verify` on the Forge PC")
     dest = into or cache / f"{archive.name.split('.')[0]}-{rec['sha256'][:12]}"
     marker = dest / f".blackbox-unpacked-{rec['sha256'][:12]}"
-    if marker.is_file():
-        return dest
-    log(f"verifying {rel} ({rec['size'] / 2**20:.0f} MiB) before first use…")
+    log(f"verifying {rel} ({rec['size'] / 2**20:.0f} MiB) before unpacking…")
     digest = hashlib.sha256()
     with open(archive, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
@@ -274,7 +276,8 @@ def ollama_env(base_env: dict, models: Path, state: Path, port: int) -> dict:
     home = state / "ollama-home"
     home.mkdir(parents=True, exist_ok=True)
     return dict(base_env, OLLAMA_MODELS=str(models), OLLAMA_NOPRUNE="1", OLLAMA_NO_CLOUD="1",
-                OLLAMA_HOST=f"127.0.0.1:{port}", OLLAMA_KEEP_ALIVE="30m", HOME=str(home), USERPROFILE=str(home))
+                OLLAMA_HOST=f"127.0.0.1:{port}", OLLAMA_KEEP_ALIVE="30m", OLLAMA_MAX_LOADED_MODELS="1",
+                OLLAMA_NUM_PARALLEL="1", HOME=str(home), USERPROFILE=str(home))
 
 
 def find_binary(base: Path, name: str) -> Optional[Path]:
@@ -449,7 +452,10 @@ def build_plan(args, vault: Optional[Vault], cache: Path, state: Path) -> Tuple[
 
     if "kiwix" in wanted:
         if http_ok(kiwix_url + "/catalog/v2/entries?count=1"):
-            notes.append(f"kiwix-serve already running at {kiwix_url}; using it")
+            if not getattr(args, "reuse_existing_services", False):
+                raise LaunchError(f"kiwix-serve already answering at {kiwix_url}; stop it, use a different "
+                                  "port, or explicitly choose --reuse-existing-services")
+            notes.append(f"WARNING: using existing kiwix-serve at {kiwix_url}; its Vault is not verified")
         elif not vault or not vault.zims():
             notes.append("no ZIM files in the Vault: the offline library will be empty")
         else:
@@ -487,8 +493,11 @@ def build_plan(args, vault: Optional[Vault], cache: Path, state: Path) -> Tuple[
     if "ollama" in wanted:
         running = http_ok(ollama_url + "/api/version")
         if running:
-            notes.append(f"Ollama already running at {ollama_url}; using its model store "
-                         "(set OLLAMA_MODELS=<Vault>\\ai\\ollama for it to see the Vault models)")
+            if not getattr(args, "reuse_existing_services", False):
+                raise LaunchError(f"Ollama already answering at {ollama_url}; stop it, use a different "
+                                  "port, or explicitly choose --reuse-existing-services")
+            notes.append(f"WARNING: using existing Ollama at {ollama_url}; model store and offline "
+                         "settings are not verified")
         elif not vault:
             notes.append("Ollama not running and no Vault: answers will quote sources without a model")
         else:
@@ -609,6 +618,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", help="answer model (default: best installed, qwen3:4b-instruct-2507 first)")
     p.add_argument("--timeout", type=float, default=180, help="seconds to wait for kiwix-serve/Ollama to start")
     p.add_argument("--open", action="store_true", help="open the dashboard in the browser when ready")
+    p.add_argument("--reuse-existing-services", action="store_true",
+                   help="explicitly reuse existing Kiwix/Ollama (their Vault and isolation are not verified)")
     p.add_argument("--check", action="store_true", help="show the plan and exit")
     p.add_argument("--version", action="version", version=f"blackbox_up {VERSION}")
     return p

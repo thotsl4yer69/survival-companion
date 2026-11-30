@@ -72,9 +72,12 @@ export async function show(container, info, catalog, points) {
     map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-left');
     map.on('style.load', addOverlay);
     map.on('click', e => { if (pickHandler) pickHandler(e.lngLat.lat, e.lngLat.lng); });
-  } else if (!current || current.file !== info.file) {
+  } else if (!current || current.file !== info.file || current.url !== info.url) {
     map.setStyle(style);
-    map.jumpTo({ center, zoom });
+    if (!current || current.file !== info.file) {
+      map.setMaxZoom(Math.min(info.maxzoom + 3, 18));
+      map.jumpTo({ center, zoom });
+    }
   }
   map.setMaxBounds(span < 300 ? [[b[0] - span * 0.25, b[1] - span * 0.25], [b[2] + span * 0.25, b[3] + span * 0.25]] : null);
   current = info;
@@ -94,5 +97,7 @@ export function state() {
   if (!map) return null;
   const c = map.getCenter();
   return { loaded: map.loaded(), zoom: map.getZoom(), center: [c.lng, c.lat], tilesLoaded: map.areTilesLoaded(),
-           layers: map.getStyle().layers.length, file: current && current.file };
+           layers: map.getStyle().layers.length, file: current && current.file,
+           waypointCount: waypoints.features.length,
+           sourceUrl: map.getStyle().sources.protomaps?.url };
 }

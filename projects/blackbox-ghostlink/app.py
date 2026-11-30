@@ -12,6 +12,8 @@ import math
 import os
 import re
 import socket
+import ssl
+import node_identity
 import sqlite3
 import sys
 import tempfile
@@ -150,6 +152,7 @@ class Store:
               id INTEGER PRIMARY KEY, name TEXT NOT NULL, latitude REAL NOT NULL,
               longitude REAL NOT NULL, category TEXT NOT NULL DEFAULT 'location',
               notes TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS node_sequences(node TEXT PRIMARY KEY, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS telemetry(
               id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, captured TEXT NOT NULL,
               values_json TEXT NOT NULL);
@@ -443,11 +446,11 @@ th{background:#dbeae4}.warning{border:2px solid #a86b15;padding:13px;background:
 
 
 class Blackbox:
-    def __init__(self, db_path=None, *, token=None, node_key=None, ha_url=None, ha_token=None, model=None, radio_enabled=False, serial_port=None, mbtiles=None,
+    def __init__(self, db_path=None, *, token=None, node_registry=None, ha_url=None, ha_token=None, model=None, radio_enabled=False, serial_port=None, mbtiles=None,
                  vault=None, kiwix_url=None, ollama_url=None, embed_model=None):
         self.store = Store(db_path or os.environ.get("BLACKBOX_DB", str(ROOT / "blackbox.sqlite3")))
         self.token = token if token is not None else os.environ.get("BLACKBOX_TOKEN", "")
-        self.node_key = node_key if node_key is not None else os.environ.get("BLACKBOX_NODE_KEY", "")
+        self.node_registry = node_registry or os.environ.get("BLACKBOX_NODE_REGISTRY")
         self.ha_url = (ha_url if ha_url is not None else os.environ.get("BLACKBOX_HA_URL", "")).rstrip("/")
         self.ha_token = ha_token if ha_token is not None else os.environ.get("BLACKBOX_HA_TOKEN", "")
         self.model = model if model is not None else os.environ.get("BLACKBOX_OLLAMA_MODEL", "")
@@ -1008,22 +1011,43 @@ def handler_factory():
                 raise ValueError("JSON body required (maximum 64 KiB)")
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("Content-Type must be application/json")
-            try: data=json.loads(self.rfile.read(n))
+            self.raw_body=self.rfile.read(n)
+            self.ingress_timer.cancel()
+            try: data=json.loads(self.raw_body)
             except (UnicodeDecodeError,ValueError): raise ValueError("Invalid JSON") from None
             if not isinstance(data,dict): raise ValueError("JSON object required")
             return data
 
-        def _authorised(self, telemetry=False):
-            app=self.server.app
-            expected = app.node_key if telemetry else app.token
-            if telemetry and not expected: return False
-            if not expected: return True
-            value = self.headers.get("X-Node-Key", "") if telemetry else self.headers.get("Authorization", "").removeprefix("Bearer ")
-            return hmac.compare_digest(value,expected)
+        def handle(self):
+            def expire():
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    return
+            self.ingress_timer = threading.Timer(self.server.ingress_seconds, expire)
+            self.ingress_timer.daemon = True
+            self.ingress_timer.start()
+            try:
+                super().handle()
+            finally:
+                self.ingress_timer.cancel()
 
-        def _require(self,telemetry=False):
-            if self._authorised(telemetry):return True
-            self._send(401,{"error":"Node key required" if telemetry else "Access token required"})
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.server.tls and (self.command != "POST" or self.path != "/api/telemetry"):
+                self._send(404, {"error":"Telemetry listener"})
+                return False
+            if self.command not in ("PATCH", "POST"):
+                self.ingress_timer.cancel()
+            return True
+
+        def _require(self):
+            expected = self.server.app.token
+            value = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if not expected or hmac.compare_digest(value.encode(),expected.encode()):
+                return True
+            self._send(401,{"error":"Access token required"})
             return False
 
         def do_GET(self):
@@ -1106,6 +1130,8 @@ def handler_factory():
                 return self._send(400,{"error":str(error)[:250]})
             except (urllib.error.URLError,TimeoutError,library.ServiceError) as error:
                 return self._send(502,{"error":str(error)[:250]})
+            except PermissionError:
+                return self._send(401,{"error":"Telemetry authentication failed"})
             except library.Busy as error:
                 return self._send(503,{"error":str(error)})
             except sqlite3.DatabaseError:
@@ -1117,7 +1143,11 @@ def handler_factory():
         def do_POST(self):
             path=urllib.parse.urlsplit(self.path).path
             is_node=path=="/api/telemetry"
-            if not self._require(is_node):return
+            if is_node:
+                if not isinstance(self.connection, ssl.SSLSocket) or not self.server.app.node_registry:
+                    return self._send(401,{"error":"Signed telemetry requires the TLS node listener"})
+            elif not self._require():
+                return
             app=self.server.app
             db=app.store
             try:
@@ -1158,7 +1188,8 @@ def handler_factory():
                     db.execute("INSERT INTO waypoints(name,latitude,longitude,category,notes) VALUES(?,?,?,?,?)",(name,lat,lon,cat,notes))
                     return self._send(201,{"ok":True})
                 if path=="/api/telemetry":
-                    node=bad_text(x.get("node_id"),"Node ID",64)
+                    node=x.get("node_id")
+                    node_identity.verify(app.node_registry,node,self.headers.get("X-Node-Signature",""),self.raw_body)
                     if not re.fullmatch(r"[A-Za-z0-9_-]+",node):raise ValueError("Node ID contains invalid characters")
                     values=x.get("values")
                     if not isinstance(values,dict) or not values or len(values)>24:raise ValueError("values must be a small object")
@@ -1166,8 +1197,7 @@ def handler_factory():
                     for key,val in values.items():
                         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}",key):raise ValueError("Invalid metric name")
                         checked[key]=safe_number(val,key,-1e12,1e12)
-                    db.execute("INSERT INTO telemetry(node_id,captured,values_json) VALUES(?,?,?)",(node,UTC(),json.dumps(checked)))
-                    db.execute("DELETE FROM telemetry WHERE id NOT IN (SELECT id FROM telemetry ORDER BY id DESC LIMIT 10000)")
+                    node_identity.record(db,node,x.get("seq"),UTC(),json.dumps(checked))
                     return self._send(201,{"ok":True,"node_id":node})
                 if path=="/api/assistant":
                     use_model=x.get("use_model",False)
@@ -1202,6 +1232,8 @@ def handler_factory():
                     if model is not None and type(model) is not str:raise ValueError("model must be a model name")
                     return self._send(200,app.ask(x.get("question"),use_model,model or None))
                 return self._send(404,{"error":"Not found"})
+            except PermissionError:
+                return self._send(401,{"error":"Telemetry authentication failed"})
             except library.Busy as error:
                 return self._send(503,{"error":str(error)})
             except library.ServiceError as error:
@@ -1278,12 +1310,46 @@ def catalogue_maps():
     return sorted(out, key=lambda m: float(m.get("approx_gb") or 0))
 
 
+def server_tls(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+
 class Server(ThreadingHTTPServer):
-    daemon_threads=True
-    allow_reuse_address=True
-    def __init__(self,addr,app):
-        self.app=app
+    daemon_threads = True
+    allow_reuse_address = True
+    ingress_seconds = 15
+
+    def __init__(self,addr,app,*,tls=None):
+        self.app = app
+        self.tls = tls
+        self.capacity = threading.BoundedSemaphore(24)
         super().__init__(addr,handler_factory())
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(self.ingress_seconds)
+        if self.tls:
+            sock = self.tls.wrap_socket(sock,server_side=True,do_handshake_on_connect=False)
+        return sock, address
+
+    def process_request(self,request,address):
+        if not self.capacity.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,address)
+        except BaseException:
+            self.capacity.release()
+            raise
+
+    def process_request_thread(self,request,address):
+        try:
+            super().process_request_thread(request,address)
+        finally:
+            self.capacity.release()
 
 
 @contextmanager
@@ -1341,7 +1407,19 @@ def serve(app,host="127.0.0.1",port=8765):
     guard=radio_ownership(app.store.path) if app.radio_enabled else nullcontext()
     with guard:
         server=Server((host,port),app)
+        node_listener = None
         try:
+            if app.node_registry:
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+                if not Path(app.node_registry).is_file():
+                    raise ValueError("Node registry is missing")
+                cert = os.environ.get("BLACKBOX_NODE_TLS_CERT")
+                key = os.environ.get("BLACKBOX_NODE_TLS_KEY")
+                if not cert or not key:
+                    raise ValueError("Node telemetry requires a TLS certificate and key")
+                address = (os.environ.get("BLACKBOX_NODE_HOST","127.0.0.1"),int(os.environ.get("BLACKBOX_NODE_PORT","8766")))
+                node_listener = Server(address,app,tls=server_tls(cert,key))
+                threading.Thread(target=node_listener.serve_forever,daemon=True).start()
             if app.radio_enabled:
                 app.store.recover_radio_outbox()
                 from radio_bridge import RadioWorker
@@ -1350,6 +1428,9 @@ def serve(app,host="127.0.0.1",port=8765):
             print(f"BLACKBOX {VERSION} listening at http://{host}:{server.server_address[1]}",flush=True)
             server.serve_forever()
         finally:
+            if node_listener:
+                node_listener.shutdown()
+                node_listener.server_close()
             server.server_close()
             if app.worker:
                 app.worker.stop()
