@@ -2,7 +2,7 @@
   "id": "tent-stake",
   "title": "Tent stake",
   "category": "shelter",
-  "description": "T-profile tent and tarp stake with a cord hook. Several print in one plate.",
+  "description": "T-profile tent and tarp stake with a tapered ridge, a thick head you can tap in with a rock, a cord hook and a pull hole. Several print on one plate.",
   "scad": "part.scad",
   "params": {
     "length": {
@@ -26,7 +26,7 @@
     "thickness": {
       "label": "Blade thickness",
       "unit": "mm",
-      "default": 4,
+      "default": 5,
       "min": 3,
       "max": 8,
       "step": 0.5,
@@ -35,10 +35,10 @@
   },
   "print": {
     "material": "PETG",
-    "notes": "Print flat. PETG bends instead of snapping in hard ground; use 4+ walls."
+    "notes": "Print flat. 4+ walls and 40% infill: PETG bends instead of snapping in hard ground. Pre-drill rocky ground with a steel peg."
   },
   "licence": "Original BLACKBOX design (owner's rights)",
   "commercial": "yes",
   "author": "BLACKBOX / MAZLABZ",
-  "version": "1.0"
+  "version": "2.0"
 }

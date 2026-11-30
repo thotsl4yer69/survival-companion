@@ -1,0 +1,44 @@
+{
+  "id": "door-wedge",
+  "title": "Door wedge and chock",
+  "category": "home",
+  "description": "Wedge with grip ridges to hold a door open or shut, chock a wheel on a slope, or level a stove. A lanyard hole at the thick end.",
+  "scad": "part.scad",
+  "params": {
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 120,
+      "min": 70,
+      "max": 180,
+      "step": 5,
+      "type": "number"
+    },
+    "height": {
+      "label": "Height",
+      "unit": "mm",
+      "default": 25,
+      "min": 12,
+      "max": 40,
+      "step": 1,
+      "type": "number"
+    },
+    "width": {
+      "label": "Width",
+      "unit": "mm",
+      "default": 40,
+      "min": 25,
+      "max": 60,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print on its side as modelled. 4 walls, 40% infill. For a wheel chock, use two and print at least 40 mm high."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

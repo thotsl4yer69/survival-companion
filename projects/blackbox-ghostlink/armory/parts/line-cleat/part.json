@@ -1,0 +1,44 @@
+{
+  "id": "line-cleat",
+  "title": "Line cleat",
+  "category": "shelter",
+  "description": "Horn cleat for ridge lines, guy lines, washing lines and boat or trailer ropes. Screws go through clearance holes in the horns, so a screwdriver reaches them.",
+  "scad": "part.scad",
+  "params": {
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 80,
+      "min": 50,
+      "max": 140,
+      "step": 5,
+      "type": "number"
+    },
+    "line_d": {
+      "label": "Rope diameter",
+      "unit": "mm",
+      "default": 6,
+      "min": 3,
+      "max": 12,
+      "step": 0.5,
+      "type": "number"
+    },
+    "width": {
+      "label": "Width",
+      "unit": "mm",
+      "default": 12,
+      "min": 8,
+      "max": 20,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print on its side as modelled. 4 walls, 50% infill. Not for lifting or life-safety loads."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

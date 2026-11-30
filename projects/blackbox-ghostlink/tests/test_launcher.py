@@ -96,6 +96,32 @@ class UnpackTests(unittest.TestCase):
         with self.assertRaises(blackbox_up.LaunchError):
             blackbox_up.unpack(v, rel, found, self.tmp / "cache2")
 
+    def test_receiver_tools_are_verified_unpacked_and_handed_to_the_app(self):
+        import hashlib
+        vault = self.tmp / "RV"
+        folder = vault / "runtimes" / "windows-amd64"
+        folder.mkdir(parents=True)
+        archive = folder / "rtl-sdr-64bit-20261018.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            for name in ("rtl_fm.exe", "rtl_power.exe", "rtl_test.exe", "rtl_adsb.exe", "librtlsdr.dll", "libusb-1.0.dll"):
+                zf.writestr("rtl-sdr-64bit-20261018/" + name, b"MZ fake " + name.encode())
+        (folder / "zadig-2.9.exe").write_bytes(b"MZ zadig")
+        recs = []
+        for f in (archive, folder / "zadig-2.9.exe"):
+            data = f.read_bytes()
+            recs.append({"path": "runtimes/windows-amd64/" + f.name, "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)})
+        (vault / "vault.json").write_text(json.dumps({"kind": "blackbox-vault", "items": {"rx": {"files": recs}}}))
+        v = blackbox_up.Vault(vault)
+        notes = []
+        env = blackbox_up.receiver_env(v, "windows-amd64", self.tmp / "cache", notes)
+        self.assertTrue((Path(env["BLACKBOX_SDR_DIR"]) / "rtl_fm.exe").is_file())
+        self.assertEqual(Path(env["BLACKBOX_ZADIG"]).name, "zadig-2.9.exe")
+        self.assertEqual(blackbox_up.receiver_env(v, "linux-arm64", self.tmp / "cache", []), {})
+        data = archive.read_bytes()
+        archive.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))          # a damaged archive is refused
+        with self.assertRaises(blackbox_up.LaunchError):
+            blackbox_up.receiver_env(blackbox_up.Vault(vault), "windows-amd64", self.tmp / "cache3", [])
+
     def test_find_vault(self):
         root = self.tmp / "drive"
         (root / "BLACKBOX").mkdir(parents=True)

@@ -248,7 +248,7 @@ async function openTopic(id){
   const link=(url,title)=>url?`<a href="${clean(url)}" target="_blank" rel="noopener noreferrer">${clean(title)}</a>`:`<span>${clean(title)}</span>`;
   const articles=g.articles.length?`<ul class="reflist">${g.articles.map(a=>`<li>${link(a.url,a.title)}<small>${clean(a.source)}</small></li>`).join('')}</ul>`:'<p class="muted">None of the reference articles for this topic are on this Vault.</p>';
   const docs=g.documents.length?`<ul class="reflist">${g.documents.map(d=>`<li>${link(d.url,d.title)}<small>${clean(d.source)}${d.pages?`, ${d.pages} pages`:''}${d.also_in&&d.also_in.length?`; also in ${clean(d.also_in.join(', '))}`:''}</small></li>`).join('')}</ul>`:'<p class="muted">No manuals or books on this Vault deal with this topic.</p>';
-  const cols=g.collections.length?`<h4>Whole collections</h4><ul class="reflist">${g.collections.map(c=>`<li>${link(c.url,c.title)}<small>${Number(c.articles).toLocaleString()} articles</small></li>`).join('')}</ul>`:'';
+  const cols=g.collections.length?`<h4>Whole collections</h4><ul class="reflist">${g.collections.map(c=>`<li>${link(c.url,c.title)}<small>${c.articles>20?`${Number(c.articles).toLocaleString()} articles`:'PDF collection'}</small></li>`).join('')}</ul>`:'';
   box.innerHTML=`<div class="guidehead"><div><h3>${clean(g.title)}</h3><p>${clean(g.blurb)}</p></div><button class="btn slim" type="button" data-close-topic>Close</button></div>
     <div class="starters">${g.questions.map(q=>`<button class="btn slim" type="button" data-ask="${clean(q)}">${clean(q)}</button>`).join('')}</div>
     <div class="guidecols"><div><h4>Reference articles</h4>${articles}${cols}</div><div><h4>Manuals and books</h4>${docs}</div></div>
@@ -407,11 +407,16 @@ function renderArmory(){
   const shown=a.parts.filter(p=>armoryFilter==='all'||p.category===armoryFilter);
   $('#armory-grid').innerHTML=shown.map(p=>{
     const out=(p.outputs||[])[0]||{};
-    const img=out.preview?`<img src="${clean(out.preview)}" alt="Preview of ${clean(p.title)}" loading="lazy">`:'<div class="noimg">Preview not built yet</div>';
+    const pics=p.pictures||[],pic=pics[0];
+    const src=out.preview||(pic&&pic.url);
+    const img=src?`<img src="${clean(src)}" alt="Preview of ${clean(p.title)}" loading="lazy" data-part-img="${clean(p.id)}">`:'<div class="noimg">No preview</div>';
+    const bb=(out.mesh&&out.mesh.bbox_mm)||(pic&&pic.bbox_mm);
+    const size=bb?`<div class="size" data-part-size="${clean(p.id)}">${bb.map(v=>Math.round(Number(v))).join(' × ')} mm${pic&&pic.volume_cm3?` · ${Number(pic.volume_cm3)} cm³`:''}</div>`:'';
+    const pieces=pics.length>1?`<div class="pieces">${pics.map((x,i)=>`<button type="button" class="${i?'':'on'}" data-piece="${clean(p.id)}" data-piece-src="${clean(x.url)}" data-piece-size="${clean((x.bbox_mm||[]).map(v=>Math.round(Number(v))).join(' × '))}">${clean(x.variant)}</button>`).join('')}</div>`:'';
     const stats=(p.outputs||[]).flatMap(o=>(o.gcode||[]).map(g=>`${clean((printers[g.printer]||{}).title||g.printer)}${o.variant?' ('+clean(o.variant)+')':''}: ${minutes(g.time_s)} · ${Number(g.weight_g).toFixed(0)} g ${clean(String(g.material).toUpperCase())}`)).join('<br>');
     const links=(p.outputs||[]).flatMap(o=>[o.stl?`<a class="btn slim" href="${clean(o.stl)}" download>STL${o.variant?' '+clean(o.variant):''}</a>`:''].concat((o.gcode||[]).filter(g=>g.url).map(g=>`<a class="btn slim" href="${clean(g.url)}" download>G-code ${clean(g.printer)}${o.variant?' '+clean(o.variant):''}</a>`))).join('');
     const custom=p.customisable&&a.tools.openscad?`<button class="btn slim" data-customise="${clean(p.id)}">Customise</button>`:'';
-    return `<article class="partcard" data-part="${clean(p.id)}">${img}<h4>${clean(p.title)}</h4>${tag(p.category)}<p>${clean(p.description)}</p><div class="stats">${stats||'Not pre-sliced'}</div><small class="muted">${clean((p.print||{}).notes||'')}</small><div class="actions">${links}${custom}</div></article>`;
+    return `<article class="partcard" data-part="${clean(p.id)}">${img}${pieces}<h4>${clean(p.title)}</h4>${tag(p.category)}${size}<p>${clean(p.description)}</p><div class="stats">${stats||'Not pre-sliced'}</div><small class="muted">${clean((p.print||{}).notes||'')}</small><div class="actions">${links}${custom}</div></article>`;
   }).join('')||empty('No parts.');
   renderArmoryBuild();
   const user=a.user_files||[];
@@ -472,8 +477,32 @@ function openCustomise(id){
   $('#custom-printer').innerHTML='<option value="">STL (any slicer)</option>'+(state.armory.tools.orcaslicer?Object.entries(printers).map(([k,v])=>`<option value="${clean(k)}">G-code for ${clean(v.title)}</option>`).join(''):'');
   $('#custom-material').value=String((p.print||{}).material||'petg').toLowerCase();
   $('#custom-note').textContent=state.armory.tools.orcaslicer?'G-code uses the vendored OrcaSlicer profiles for your printers.':'OrcaSlicer is not installed on this machine: custom parts download as STL.';
+  const first=(p.pictures||[])[0];
+  $('#custom-img').src=first?first.url:'';$('#custom-img').hidden=!first;
+  $('#custom-size').textContent=first&&first.bbox_mm?`Default size: ${first.bbox_mm.map(v=>Math.round(Number(v))).join(' × ')} mm`:'';
   $('#armory-custom').hidden=false;$('#armory-custom').scrollIntoView({behavior:'smooth'});
 }
+let customTimer=null,customSeq=0,customUrl=null;
+async function customPreview(){
+  if(!customPart||!state.armory?.tools?.openscad)return;
+  const f=Object.fromEntries(new FormData($('#custom-form')));
+  const params=Object.fromEntries(Object.entries(f).filter(([k])=>k.startsWith('p_')).map(([k,v])=>[k.slice(2),Number(v)]));
+  const seq=++customSeq,img=$('#custom-img');
+  img.dataset.busy='1';$('#custom-size').textContent='Rendering a preview…';
+  try{
+    const res=await fetch('/api/armory/preview',{method:'POST',headers:authenticatedHeaders({'Content-Type':'application/json'}),body:JSON.stringify({part:customPart.id,params,variant:f.variant||''})});
+    if(seq!==customSeq)return;
+    if(!res.ok){let msg=`HTTP ${res.status}`;try{msg=(await res.json()).error||msg;}catch{}throw Error(msg);}
+    const info=JSON.parse(res.headers.get('X-Part-Size')||'{}');
+    const blob=await res.blob();if(seq!==customSeq)return;
+    if(customUrl)URL.revokeObjectURL(customUrl);customUrl=URL.createObjectURL(blob);img.src=customUrl;img.hidden=false;
+    const printers=state.armory.printers||{},misfit=Object.entries(info.fits||{}).filter(([,ok])=>!ok).map(([k])=>(printers[k]||{}).title||k);
+    $('#custom-size').innerHTML=`${clean((info.bbox_mm||[]).map(v=>Math.round(Number(v))).join(' × '))} mm · ${clean(String(info.volume_cm3))} cm³`+(misfit.length?` · <span class="warn">too big for ${clean(misfit.join(' and '))}</span>`:'');
+  }catch(err){if(seq===customSeq)$('#custom-size').textContent='Preview failed: '+err.message;}
+  finally{if(seq===customSeq)img.dataset.busy='';}
+}
+$('#custom-form').addEventListener('input',()=>{clearTimeout(customTimer);customTimer=setTimeout(customPreview,800);});
+$('#custom-form').addEventListener('change',()=>{clearTimeout(customTimer);customTimer=setTimeout(customPreview,300);});
 async function downloadPost(path,payload){
   const response=await fetch('/api/'+path,{method:'POST',headers:authenticatedHeaders({'Content-Type':'application/json'}),body:JSON.stringify(payload)});
   if(response.status===401){try{await response.text();}catch{}$('#auth-gate').hidden=false;throw Error('Access token required');}
@@ -486,10 +515,38 @@ async function downloadPost(path,payload){
 function renderNotes(){
   $('#note-list').innerHTML=state.notes.length?state.notes.map(x=>record(x.title,x.body,`<small>${clean(x.created)}</small>`,button('Delete','delete-notes',x.id))).join(''):empty('No field notes yet.');
 }
+// ---- Map: every Vault map as one map, place search, nearest help, my position, measuring
+const geo={
+  km(a,b,c,d){const r=Math.PI/180,x=Math.sin((c-a)*r/2)**2+Math.cos(a*r)*Math.cos(c*r)*Math.sin((d-b)*r/2)**2;return 6371.0088*2*Math.asin(Math.min(1,Math.sqrt(x)));},
+  deg(a,b,c,d){const r=Math.PI/180,y=Math.sin((d-b)*r)*Math.cos(c*r),x=Math.cos(a*r)*Math.sin(c*r)-Math.sin(a*r)*Math.cos(c*r)*Math.cos((d-b)*r);return (Math.atan2(y,x)/r+360)%360;},
+  point(deg){return ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'][Math.round(deg/22.5)%16];},
+  dist(km){return km<1?`${Math.round(km*1000)} m`:km<20?`${km.toFixed(1)} km`:`${Math.round(km)} km`;},
+  away(from,lat,lon){return from?`${geo.dist(geo.km(from.lat,from.lon,lat,lon))} ${geo.point(geo.deg(from.lat,from.lon,lat,lon))}`:'';},
+};
+const mapUI={me:stored('blackbox_my_position',null),wired:false,results:[],essentials:{},index:null,poll:null,pin:null};
+function myPosition(){const m=mapUI.me;return m&&Number.isFinite(m.lat)&&Number.isFinite(m.lon)?m:null;}
+function setMyPosition(pos){
+  mapUI.me=pos?{lat:pos.lat,lon:pos.lon,accuracy:Math.round(pos.accuracy||0),source:pos.source,at:Date.now()}:null;
+  store('blackbox_my_position',mapUI.me);
+  if(mapModule)mapModule.setPosition(mapUI.me);
+  paintPosition();renderWaypoints();
+}
+function paintPosition(){
+  const me=myPosition();
+  $('#map-position').textContent=me?`You: ${me.lat.toFixed(5)}, ${me.lon.toFixed(5)}${me.source==='gps'?` (±${me.accuracy} m, located ${new Date(me.at).toLocaleTimeString()})`:' (set by hand)'}`:'Your position is not set';
+}
 function renderWaypoints(){
-  const points=state.waypoints;
+  const points=state.waypoints,vector=!!(mapsCatalog&&(mapsCatalog.maps||[]).some(m=>!m.error));
   if(mapModule)mapModule.setWaypoints(points);
-  $('#waypoint-list').innerHTML=points.length?points.map(p=>record(p.name,`${Number(p.latitude).toFixed(6)}, ${Number(p.longitude).toFixed(6)}${p.notes?'\n'+p.notes:''}`,tag(p.category),button('Delete','delete-waypoints',p.id))).join(''):empty('No waypoints recorded.');
+  $('#waypoint-count').textContent=points.length?`${points.length} saved`:'';
+  const me=myPosition();
+  $('#waypoint-list').innerHTML=points.length?points.map(p=>{
+    const lat=Number(p.latitude),lon=Number(p.longitude),away=geo.away(me,lat,lon);
+    return record(p.name,`${lat.toFixed(5)}, ${lon.toFixed(5)}${away?' · '+away+' from you':''}${p.notes?'\n'+p.notes:''}`,tag(p.category),
+      (vector?`<button class="btn slim" type="button" data-show-wp="${Number(p.id)}">Show on map</button>`:'')+button('Delete','delete-waypoints',p.id));
+  }).join(''):empty('No waypoints yet. Click the map or search for a place, then save it.');
+  $('#plot-fallback').hidden=vector;
+  if(vector)return;
   if(!points.length){$('#point-plot').innerHTML='<div class="muted">No coordinates to plot.</div>';$('#tile-map-section').hidden=true;return;}
   const lat=points.map(p=>Number(p.latitude)), lon=points.map(p=>Number(p.longitude));
   const minLat=Math.min(...lat),maxLat=Math.max(...lat),minLon=Math.min(...lon),maxLon=Math.max(...lon);
@@ -522,11 +579,10 @@ async function refreshMaps(){
     const maps=(mapsCatalog.maps||[]).filter(m=>!m.error);
     $('#vector-map-section').hidden=!maps.length;
     $('#map-empty').hidden=!!maps.length;
+    renderWaypoints();
     if(!maps.length){renderMapEmpty();return;}
-    const sel=$('#map-select'),keep=sel.value;
-    sel.innerHTML=maps.map(m=>`<option value="${clean(m.file)}">${clean(m.title)} · z${Number(m.minzoom)}-${Number(m.maxzoom)}</option>`).join('');
-    if(maps.some(m=>m.file===keep))sel.value=keep;
-    await showSelectedMap();
+    await showMap({...mapsCatalog,maps});
+    loadPlaceStatus();
   }catch(err){$('#map-status').textContent='Map error: '+err.message;}
 }
 function renderMapEmpty(){
@@ -537,13 +593,94 @@ function renderMapEmpty(){
   $('#map-empty-cmd').textContent=scout.length?`forge\\forge.cmd fetch "${target}" --profile scout --only ${scout.join(' ')}\n\nOn Linux:  python3 forge/forge.py fetch "${target}" --profile scout --only ${scout.join(' ')}`:'';
   $('#map-empty-cmd').hidden=!scout.length;
 }
-async function showSelectedMap(){
-  const info=(mapsCatalog?.maps||[]).find(m=>m.file===$('#map-select').value);if(!info)return;
+async function showMap(cat){
   $('#map-status').textContent='Loading…';
   mapModule=mapModule||await import('/map.js');
-  const m=await mapModule.show($('#vector-map'),info,mapsCatalog,state.waypoints);
-  mapModule.onPick((lat,lon)=>{const f=$('#waypoint-form');f.latitude.value=lat.toFixed(6);f.longitude.value=lon.toFixed(6);f.name.focus();notice(`Picked ${lat.toFixed(5)}, ${lon.toFixed(5)}: name it and save`);});
-  m.once('idle',()=>{$('#map-status').textContent=`${(info.size/1048576).toFixed(1)} MB · ${info.name||'vector map'}`;});
+  const m=await mapModule.show($('#vector-map'),cat,state.waypoints);
+  if(!mapUI.wired){
+    mapUI.wired=true;
+    mapModule.onPick((lat,lon)=>{
+      const f=$('#waypoint-form');f.latitude.value=lat.toFixed(6);f.longitude.value=lon.toFixed(6);
+      mapUI.pin={name:'Dropped pin',label:'Clicked on the map',lat,lon,kind:'pin'};mapModule.setPin(mapUI.pin);
+    });
+    mapModule.onMove((lat,lon,kind)=>{$('#map-readout').textContent=`${kind==='pointer'?'Pointer':'Centre'}: ${mapModule.latLonText(lat,lon)} · ${mapModule.gridText(lat,lon)}`;});
+    mapModule.onMeasure((km,n)=>{$('#measure-total').textContent=n<2?(n?'Click the next point':'Click the map to start measuring'):`${geo.dist(km)} · ${n} points`;});
+  }
+  mapModule.setPosition(myPosition());
+  paintPosition();
+  $('#flavor-btn').textContent=mapModule.getFlavor()==='dark'?'Light map':'Dark map';
+  const total=cat.maps.reduce((a,x)=>a+(Number(x.size)||0),0);
+  const best=cat.maps[0];
+  const mb=total/1048576;
+  const done=()=>{$('#map-status').textContent=`${cat.maps.length} map${cat.maps.length===1?'':'s'} · ${mb<10?mb.toFixed(1):mb.toFixed(0)} MB · detail to zoom ${Number(best.maxzoom)}`;};
+  if(m.loaded())done();else m.once('idle',done);
+}
+// Where "nearest" and search distances are measured from: your position, else the middle of the map.
+function reference(){const me=myPosition();if(me)return {...me,what:'your position'};const c=mapModule&&mapModule.centre();return c?{...c,what:'the map centre'}:null;}
+async function loadPlaceStatus(){
+  try{
+    const st=await api('places/status');mapUI.index=st;mapUI.essentials=st.essentials||{};
+    if(!$('#nearby').dataset.ready){
+      const chips=['hospital','pharmacy','police','fire','water','fuel','shelter','food','toilets'].filter(k=>mapUI.essentials[k]);
+      $('#nearby').insertAdjacentHTML('beforeend',chips.map(k=>`<button type="button" data-near="${clean(k)}">${clean(mapUI.essentials[k])}</button>`).join(''));
+      $('#nearby').dataset.ready='1';
+    }
+    clearTimeout(mapUI.poll);
+    if(st.state==='building'&&$('#navigation').classList.contains('active'))mapUI.poll=setTimeout(loadPlaceStatus,4000);
+    if(!$('#map-side').hidden&&$('#map-side').dataset.waiting)$('#map-side-note').textContent=indexNote(st);
+  }catch(err){/* search reports the error when used */}
+}
+function indexNote(st){
+  if(!st)return '';
+  if(st.state==='building')return `Building the place index from the maps: ${Math.round(st.percent||0)} % (${clean(st.map||'')}). This happens once per set of maps and takes a few minutes.`;
+  if(st.state==='error')return 'The place index could not be built: '+(st.error||'unknown error');
+  if(!st.ready)return 'The place index has not been built yet.';
+  return '';
+}
+function showResults(title,note,list,{fit=true}={}){
+  mapUI.results=list;
+  $('#map-side').hidden=false;$('#map-side-title').textContent=title;$('#map-side-note').textContent=note||'';
+  $('#map-side').dataset.waiting=list.length?'':'1';
+  $('#map-results').innerHTML=list.map((r,i)=>`<li><button type="button" data-place-idx="${i}"><strong>${clean(r.name)}</strong><small>${clean(r.label)}${r.near?', '+clean(r.near):''}</small>${r.distance_km!=null?`<span class="dist">${clean(geo.dist(r.distance_km))}<small>${clean(r.bearing||'')}</small></span>`:''}</button></li>`).join('');
+  mapModule.setResults(list);
+  const ref=reference();
+  if(fit&&list.length)mapModule.fitTo(list.slice(0,6).map(r=>({lat:r.lat,lon:r.lon})).concat(ref&&list[0].distance_km!=null&&list[0].distance_km<60?[{lat:ref.lat,lon:ref.lon}]:[]));
+}
+const ZOOM_FOR={city:11,town:12,village:13,suburb:13,quarter:14,hamlet:14,neighbourhood:15,locality:14,road:16,track:16,country:4,region:6,state:6};
+function goPlace(r){mapUI.pin=r;mapModule.setPin(r);mapModule.flyTo(r.lat,r.lon,ZOOM_FOR[r.kind]||16);}
+async function searchPlaces(q){
+  q=q.trim();if(!q||!mapModule)return;
+  const ref=reference(),at=ref?`&lat=${ref.lat.toFixed(6)}&lon=${ref.lon.toFixed(6)}`:'';
+  try{
+    const r=await api(`places?q=${encodeURIComponent(q)}${at}`);
+    if(r.coordinates){$('#map-side').hidden=true;goPlace({name:q,label:'Coordinates',lat:r.coordinates.lat,lon:r.coordinates.lon,kind:'pin'});return;}
+    if(!r.results.length){showResults(`No match for “${q}”`,indexNote(r.index)||'Try fewer words, a street or town name, or coordinates such as -36.757, 144.279.',[]);return;}
+    showResults(`${r.results.length} result${r.results.length===1?'':'s'} for “${q}”`,(indexNote(r.index)||'')+(ref?` Distances from ${ref.what}.`:''),r.results,{fit:false});
+    goPlace(r.results[0]);
+  }catch(err){notice(err.message);}
+}
+async function nearest(kind,btn){
+  const ref=reference();if(!ref||!mapModule)return;
+  $$('#nearby button').forEach(b=>b.classList.toggle('active',b===btn));
+  try{
+    const r=await api(`places?near=${encodeURIComponent(kind)}&lat=${ref.lat.toFixed(6)}&lon=${ref.lon.toFixed(6)}`);
+    const note=(indexNote(r.index)||'')+` From ${ref.what}${ref.what==='the map centre'?' (set your position with My position, or click the map and choose I am here)':''}. Straight-line distances, not road distances.`;
+    showResults(r.results.length?`Nearest: ${r.label}`:`No ${r.label.toLowerCase()} found nearby`,note.trim(),r.results);
+  }catch(err){notice(err.message);}
+}
+function locateMe(){
+  const fail=msg=>notice((msg?msg+'. ':'')+'Click the map where you are and choose “I am here” to set your position by hand.');
+  if(!navigator.geolocation)return fail('This browser has no location service here');
+  $('#locate-btn').disabled=true;$('#locate-btn').textContent='Locating…';
+  navigator.geolocation.getCurrentPosition(p=>{
+    $('#locate-btn').disabled=false;$('#locate-btn').textContent='My position';
+    setMyPosition({lat:p.coords.latitude,lon:p.coords.longitude,accuracy:p.coords.accuracy,source:'gps'});
+    if(mapModule)mapModule.flyTo(p.coords.latitude,p.coords.longitude,15);
+  },err=>{
+    $('#locate-btn').disabled=false;$('#locate-btn').textContent='My position';
+    const me=myPosition();if(me&&mapModule){mapModule.flyTo(me.lat,me.lon,15);}
+    fail(err.code===1?'Location permission was refused':'This computer could not report its position (no GPS or location service)');
+  },{enableHighAccuracy:true,timeout:15000,maximumAge:60000});
 }
 async function renderOfflineTiles(){
   const box=$('#tile-map'),points=state.waypoints,info=state.status?.maps;
@@ -717,7 +854,8 @@ $$('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{
   const named=$$('.navitem[data-tab]').find(x=>x.dataset.tab===tab)||btn;
   $('#page-title').textContent=[...named.childNodes].filter(n=>!(n.classList&&n.classList.contains('glyph'))).map(n=>n.textContent).join('').trim();
   if(tab==='system' || tab==='sensors')refresh();
-  if(tab==='navigation'){renderOfflineTiles();refreshMaps();}
+  if(tab==='navigation'){renderOfflineTiles();refreshMaps().then(mapAircraft);}else{clearTimeout(mapUI.poll);clearTimeout(rx.mapAirTimer);}
+  if(tab==='receiver')rxOpen();
   if(tab==='knowledge')refreshLibrary();
   if(tab==='armory')refreshArmory();
   if(tab==='guides')loadGuides();
@@ -740,8 +878,40 @@ document.addEventListener('click',async e=>{
   if(e.target.closest('[data-close-topic]')){guides.open=null;$('#guide-topic').hidden=true;renderTopics();return;}
   const starter=e.target.closest('[data-ask]');
   if(starter){goTab('knowledge');$('#knowledge-form input[name="question"]').value=starter.dataset.ask;runAsk(starter.dataset.ask);return;}
+  const rxChan=e.target.closest('[data-rx-hz]');
+  if(rxChan){rx.modeTouched=true;rxListen(Number(rxChan.dataset.rxHz),rxChan.dataset.rxMode);return;}
+  const unfav=e.target.closest('[data-rx-unfav]');
+  if(unfav){try{await api('sdr/favourites/'+Number(unfav.dataset.rxUnfav),'DELETE');await rxRefresh();}catch(err){notice(err.message);}return;}
+  const dl=e.target.closest('[data-rx-download]');
+  if(dl){fetchFile('sdr/recordings/'+encodeURIComponent(dl.dataset.rxDownload),dl.dataset.rxDownload).catch(err=>notice(err.message));return;}
+  const delrec=e.target.closest('[data-rx-delrec]');
+  if(delrec){if(!confirm('Delete this recording?'))return;try{await api('sdr/recordings/'+encodeURIComponent(delrec.dataset.rxDelrec),'DELETE');rxLoadRecordings();}catch(err){notice(err.message);}return;}
+  const near=e.target.closest('[data-near]');
+  if(near){nearest(near.dataset.near,near);return;}
+  const placeBtn=e.target.closest('[data-place-idx]');
+  if(placeBtn){const r=mapUI.results[Number(placeBtn.dataset.placeIdx)];if(r)goPlace(r);return;}
+  const showWp=e.target.closest('[data-show-wp]');
+  if(showWp){const w=state.waypoints.find(x=>x.id===Number(showWp.dataset.showWp));if(w&&mapModule){window.scrollTo({top:$('#vector-map-section').offsetTop-20,behavior:'smooth'});mapModule.flyTo(Number(w.latitude),Number(w.longitude),15);}return;}
+  const savePlace=e.target.closest('[data-save-place]');
+  if(savePlace){
+    let pl={};try{pl=JSON.parse(savePlace.dataset.savePlace);}catch{}
+    const f=$('#waypoint-form');f.latitude.value=Number(pl.lat).toFixed(6);f.longitude.value=Number(pl.lon).toFixed(6);
+    f.name.value=pl.name&&pl.name!=='Dropped pin'?pl.name:'';
+    const cat={drinking_water:'water',water_point:'water',spring:'water',shelter:'shelter',camp_site:'shelter',alpine_hut:'shelter',wilderness_hut:'shelter',supermarket:'supply',convenience:'supply',fuel:'supply',hardware:'supply'}[pl.kind];
+    if(cat)f.category.value=cat;
+    if(mapModule)mapModule.closePopup();
+    f.scrollIntoView({behavior:'smooth',block:'center'});f.name.focus();return;
+  }
+  const setMe=e.target.closest('[data-set-me]');
+  if(setMe){let pl={};try{pl=JSON.parse(setMe.dataset.setMe);}catch{}if(Number.isFinite(pl.lat)){setMyPosition({lat:pl.lat,lon:pl.lon,accuracy:0,source:'hand'});if(mapModule)mapModule.closePopup();notice('Position set. Nearest help and distances are measured from here.');}return;}
+  const wpDel=e.target.closest('[data-wp-delete]');
+  if(wpDel){if(!confirm('Permanently delete this waypoint?'))return;try{await action('waypoints/'+Number(wpDel.dataset.wpDelete),'DELETE');if(mapModule)mapModule.closePopup();notice('Waypoint removed.');}catch(err){notice(err.message);}return;}
   const cat=e.target.closest('[data-armory-cat]');
   if(cat){armoryFilter=cat.dataset.armoryCat;renderArmory();return;}
+  const piece=e.target.closest('[data-piece]');
+  if(piece){const card=piece.closest('.partcard');card.querySelectorAll('[data-piece]').forEach(b=>b.classList.toggle('on',b===piece));
+    const im=card.querySelector('[data-part-img]');if(im)im.src=piece.dataset.pieceSrc;
+    const sz=card.querySelector('[data-part-size]');if(sz&&piece.dataset.pieceSize)sz.textContent=piece.dataset.pieceSize+' mm';return;}
   const cust=e.target.closest('[data-customise]');
   if(cust){openCustomise(cust.dataset.customise);return;}
   const btn=e.target.closest('[data-action], [data-doc]');if(!btn)return;
@@ -768,18 +938,232 @@ document.addEventListener('click',async e=>{
     }
   }catch(err){notice(err.message);}
 });
+// ---- Receiver: a USB RTL-SDR, receive only. One activity at a time: listen, scan, aircraft or 433 MHz sensors.
+const rx={st:null,presets:null,timer:null,scanTimer:null,airTimer:null,mapAirTimer:null,modeTouched:false,
+  audio:{ctx:null,gain:null,abort:null,next:0}};
+const MHZ=hz=>(hz/1e6).toFixed(hz%1000?4:3).replace(/0+$/,'').replace(/\.$/,'.0');
+function rxGuessMode(mhz){return mhz>=87.5&&mhz<=108?'wfm':(mhz>=108&&mhz<137)||mhz<28.8?'am':'nfm';}
+async function rxLoadPresets(){
+  if(rx.presets)return;
+  rx.presets=await api('sdr/presets');
+  $('#rx-modesel').innerHTML=Object.entries(rx.presets.modes).map(([k,v])=>`<option value="${clean(k)}">${clean(v)}</option>`).join('');
+  $('#rx-presets').innerHTML=rx.presets.groups.map(g=>`<div><h4>${clean(g.group)}</h4><div class="row">${g.items.map(i=>
+    `<button type="button" class="chan" data-rx-hz="${Number(i.hz)}" data-rx-mode="${clean(i.mode)}" title="${clean(MHZ(i.hz))} MHz"><b>${clean(i.name)}</b><small>${clean(i.note)}</small></button>`).join('')}</div></div>`).join('');
+  $('#rx-cb').innerHTML=rx.presets.cb.map(c=>`<option value="${Number(c.hz)}"${c.channel===5?' selected':''}>Channel ${Number(c.channel)} · ${clean(MHZ(c.hz))}${c.note?' · '+clean(c.note):''}</option>`).join('');
+  $('#rx-band').innerHTML=Object.entries(rx.presets.bands).map(([k,b])=>`<option value="${clean(k)}">${clean(b.label)}</option>`).join('');
+}
+function rxPaint(st){
+  rx.st=st;
+  const box=$('#rx-state');box.dataset.state=st.state;
+  $('#rx-headline').textContent=st.headline;
+  const usb=(st.usb||[])[0];
+  $('#rx-sub').textContent=st.error?st.error:st.state==='ready'||st.state==='busy-here'?
+    [usb?`USB ${usb.vid}:${usb.pid}`:'',usb&&usb.driver?`driver ${usb.driver}`:'',st.probe&&st.probe.gains&&st.probe.gains.length?`${st.probe.gains.length} gain steps`:''].filter(Boolean).join(' · '):
+    st.state==='no-tools'?'BLACKBOX drives the dongle with the rtl-sdr command-line tools.':'';
+  $('#rx-steps').hidden=!st.steps.length;
+  $('#rx-steps').innerHTML=st.steps.map(x=>`<li>${clean(x).replace(/(echo .+?rtlsdr\.conf|sudo [a-z0-9 _.\-]+|FORGE\.cmd fetch [^,.]+)/g,'<code>$1</code>')}</li>`).join('');
+  const listening=st.mode==='listen',busy=st.mode!=='idle';
+  $('#rx-mode-chip').textContent={idle:'Idle',listen:'Listening',scan:'Scanning',aircraft:'Tracking aircraft',sensors:'433 MHz sensors'}[st.mode]||st.mode;
+  $('#rx-mode-chip').className='chip'+(busy?'':' muted');
+  $('#rx-stop').disabled=!busy;
+  $('#rx-record').disabled=!listening;
+  $('#rx-record').setAttribute('aria-pressed',String(!!st.recording));
+  $('#rx-record').textContent=st.recording?`Stop recording (${Math.round(st.recording.seconds)} s)`:'Record';
+  $('#rx-now').hidden=!listening;
+  if(listening){
+    $('#rx-now-freq').textContent=MHZ(st.detail.hz)+' MHz';
+    $('#rx-now-mode').textContent=st.detail.mode_label;
+    const lvl=Math.max(-60,Math.min(0,st.level_db??-60));
+    $('#rx-meter').style.width=`${Math.round((lvl+60)/60*100)}%`;
+    $('#rx-meter-box').setAttribute('aria-valuenow',String(Math.round(lvl)));
+    $('#rx-now-note').textContent=rx.audio.abort?`Playing here · signal ${Math.round(lvl)} dBFS`:'Not playing in this browser: press Listen to hear it';
+    $$('.chan').forEach(b=>b.classList.toggle('on',Number(b.dataset.rxHz)===st.detail.hz));
+  }else $$('.chan').forEach(b=>b.classList.remove('on'));
+  $('#rx-air-btn').textContent=st.mode==='aircraft'?'Tracking…':'Track aircraft';
+  $('#rx-433-btn').textContent=st.mode==='sensors'?'Listening…':'Listen';
+  $('#rx-433-btn').disabled=!st.tools.rtl_433&&st.mode!=='sensors';
+  if(!st.tools.rtl_433)$('#rx-433-note').textContent='Needs rtl_433: on the Orin, sudo apt install rtl-433; on Windows, put rtl_433.exe with the receiver tools.';
+  const s=st.settings||{};
+  if(document.activeElement!==$('#rx-squelch')){$('#rx-squelch').value=s.squelch||0;$('#rx-squelch-out').textContent=s.squelch?s.squelch:'off';}
+  if(document.activeElement!==$('#rx-gain')){$('#rx-gain').value=s.gain==null?-1:s.gain;$('#rx-gain-out').textContent=s.gain==null?'auto':s.gain+' dB';}
+  if(document.activeElement!==$('#rx-ppm'))$('#rx-ppm').value=s.ppm||0;
+  if(!$('#rx-mhz').value&&s.last){$('#rx-mhz').value=MHZ(s.last.hz);$('#rx-modesel').value=s.last.mode;}
+  $('#rx-favs').innerHTML=(s.favourites||[]).map((f,i)=>`<li><button type="button" class="linkish" data-rx-hz="${Number(f.hz)}" data-rx-mode="${clean(f.mode)}">${clean(f.name)}<small>${clean(MHZ(f.hz))} MHz · ${clean((rx.presets&&rx.presets.modes[f.mode])||f.mode)}</small></button><button class="btn slim" type="button" data-rx-unfav="${i}">Remove</button></li>`).join('')||'<li class="muted">None yet. Tune a channel, then Save this channel.</li>';
+  if(!listening&&rx.audio.abort)rxStopAudio();
+}
+async function rxRefresh(check=false){
+  try{rxPaint(check?await api('sdr/check','POST',{}):await api('sdr/status'));}
+  catch(err){$('#rx-headline').textContent='Receiver status unavailable';$('#rx-sub').textContent=err.message;}
+  clearTimeout(rx.timer);
+  const here=$('#receiver').classList.contains('active');
+  if(here||(rx.st&&rx.st.mode==='listen'))rx.timer=setTimeout(rxRefresh,rx.st&&rx.st.mode==='listen'?1000:here?6000:5000);
+}
+function rxStopAudio(){if(rx.audio.abort){rx.audio.abort.abort();rx.audio.abort=null;}}
+async function rxPlay(){
+  rxStopAudio();
+  const A=rx.audio;
+  if(!A.ctx){const C=window.AudioContext||window.webkitAudioContext;if(!C)throw Error('This browser cannot play live audio');A.ctx=new C();A.gain=A.ctx.createGain();A.gain.connect(A.ctx.destination);}
+  await A.ctx.resume();
+  A.gain.gain.value=(Number($('#rx-volume').value)/100)**2;
+  const ctl=new AbortController();A.abort=ctl;A.next=0;
+  let res;
+  try{res=await fetch('/api/sdr/audio',{headers:authenticatedHeaders(),signal:ctl.signal});}catch(err){if(A.abort===ctl)A.abort=null;return;}
+  if(!res.ok){if(A.abort===ctl)A.abort=null;return;}
+  const rate=Number(res.headers.get('X-Sample-Rate'))||24000,reader=res.body.getReader();
+  let carry=null;
+  try{
+    for(;;){
+      const {value,done}=await reader.read();if(done)break;
+      let bytes=value;
+      if(carry){const m=new Uint8Array(carry.length+bytes.length);m.set(carry);m.set(bytes,carry.length);bytes=m;carry=null;}
+      if(bytes.length%2){carry=bytes.slice(bytes.length-1);bytes=bytes.slice(0,bytes.length-1);}
+      const n=bytes.length/2;if(!n)continue;
+      const dv=new DataView(bytes.buffer,bytes.byteOffset,bytes.length),buf=A.ctx.createBuffer(1,n,rate),ch=buf.getChannelData(0);
+      for(let i=0;i<n;i++)ch[i]=dv.getInt16(2*i,true)/32768;
+      const src=A.ctx.createBufferSource();src.buffer=buf;src.connect(A.gain);
+      const now=A.ctx.currentTime;
+      if(A.next<now+0.03||A.next>now+1.5)A.next=now+0.3;   // keep a short cushion; drop latency that built up
+      src.start(A.next);A.next+=buf.duration;
+    }
+  }catch(err){/* aborted: retuned or stopped */}
+  finally{if(A.abort===ctl)A.abort=null;}
+}
+async function rxListen(hz,mode){
+  try{
+    const mhz=hz/1e6;
+    $('#rx-mhz').value=MHZ(hz);if(mode)$('#rx-modesel').value=mode;
+    await api('sdr/listen','POST',{mhz,mode:$('#rx-modesel').value});
+    rxPlay().catch(err=>notice(err.message));
+    await rxRefresh();
+  }catch(err){notice(err.message);rxRefresh();}
+}
+async function rxApplySettings(patch){
+  try{
+    const s=await api('sdr/settings','PATCH',patch);
+    if(rx.st){rx.st.settings=s;}
+    if(rx.st&&rx.st.mode==='listen')rxListen(rx.st.detail.hz,rx.st.detail.mode);   // the tools take these at start-up
+  }catch(err){notice(err.message);}
+}
+function rxDrawSpectrum(result){
+  const c=$('#rx-spectrum'),g=c.getContext('2d'),w=c.width=Math.max(320,Math.round(c.clientWidth*(window.devicePixelRatio||1))),h=c.height=Math.round(220*(window.devicePixelRatio||1));
+  g.clearRect(0,0,w,h);
+  const pts=(result&&result.spectrum)||[];
+  if(pts.length<2){g.fillStyle='#86958c';g.font=`${14*(window.devicePixelRatio||1)}px sans-serif`;g.fillText(result?'No readings':'Choose a band and press Scan',16,30);return;}
+  const f0=result.start_hz,f1=result.stop_hz,dbs=pts.map(p=>p[1]),lo=Math.min(...dbs)-3,hi=Math.max(...dbs)+3,pad=8;
+  const X=f=>pad+(f-f0)/(f1-f0)*(w-2*pad),Y=d=>h-pad-(d-lo)/(hi-lo)*(h-2*pad-18);
+  if(result.floor_db!=null){g.strokeStyle='#44544b';g.setLineDash([6,6]);g.beginPath();g.moveTo(pad,Y(result.floor_db));g.lineTo(w-pad,Y(result.floor_db));g.stroke();g.setLineDash([]);}
+  g.beginPath();g.moveTo(X(pts[0][0]),h-pad);pts.forEach(p=>g.lineTo(X(p[0]),Y(p[1])));g.lineTo(X(pts[pts.length-1][0]),h-pad);g.closePath();
+  g.fillStyle='rgba(244,182,63,0.18)';g.fill();
+  g.beginPath();pts.forEach((p,i)=>i?g.lineTo(X(p[0]),Y(p[1])):g.moveTo(X(p[0]),Y(p[1])));g.strokeStyle='#f4b63f';g.lineWidth=1.5*(window.devicePixelRatio||1);g.stroke();
+  g.fillStyle='#eef1ea';g.font=`${12*(window.devicePixelRatio||1)}px sans-serif`;
+  (result.peaks||[]).slice(0,8).forEach(pk=>{const x=X(pk.hz),y=Y(pk.db);g.fillRect(x-1,y-6,2,6);g.fillText(MHZ(pk.hz),Math.min(x+3,w-70),Math.max(y-8,14));});
+  g.fillStyle='#86958c';g.fillText(MHZ(f0)+' MHz',pad,h-pad-2);const t=MHZ(f1)+' MHz';g.fillText(t,w-pad-g.measureText(t).width,h-pad-2);
+}
+function rxPaintScan(view){
+  const r=view.result;
+  $('#rx-scan-btn').disabled=view.running;$('#rx-scan-btn').textContent=view.running?`Scanning ${view.progress||0} %`:'Scan';
+  if(!r){if(!view.running)rxDrawSpectrum(null);return;}
+  rxDrawSpectrum(r);
+  $('#rx-scan-note').textContent=`${r.label}, swept at ${r.when}. Noise floor ${r.floor_db} dB. ${r.peaks.length?'Strongest channels below: press one to listen.':'Nothing stood clear of the noise; try another band or a better antenna.'}`;
+  $('#rx-peaks').innerHTML=r.peaks.map(p=>`<li><button type="button" data-rx-hz="${Number(p.hz)}" data-rx-mode="${clean(r.listen_mode)}"><b>${clean(MHZ(p.hz))}</b><small>${clean(String(p.above_floor_db))} dB above the noise</small></button></li>`).join('');
+}
+async function rxPollScan(){
+  clearTimeout(rx.scanTimer);
+  try{const v=await api('sdr/scan');rxPaintScan(v);if(v.running)rx.scanTimer=setTimeout(rxPollScan,700);else rxRefresh();}catch(err){notice(err.message);}
+}
+function rxPaintAir(v){
+  const list=v.aircraft||[];
+  $('#rx-air').innerHTML=list.length?list.map(a=>`<tr><td><b>${clean(a.callsign||a.icao)}</b>${a.callsign?` <small>${clean(a.icao)}</small>`:''}</td><td>${a.altitude_ft!=null?clean(Math.round(a.altitude_ft).toLocaleString()+' ft'):'—'}</td><td>${a.speed_kt!=null?clean(Math.round(a.speed_kt)+' kt'):'—'}</td><td>${a.track!=null?clean(Math.round(a.track)+'°'):'—'}</td><td>${clean(Math.round(a.age_s)+' s ago')}${a.lat!=null?'':' <small>no position yet</small>'}</td></tr>`).join(''):
+    `<tr><td colspan="5" class="muted">${v.running?'Listening on 1090 MHz. Aircraft appear as their broadcasts are heard.':'Press Track aircraft.'}</td></tr>`;
+  if(v.running)$('#rx-air-note').textContent=`${list.length} aircraft · ${v.frames} messages decoded${v.bad_frames?`, ${v.bad_frames} damaged ones skipped`:''}.`;
+}
+async function rxPollAir(){
+  clearTimeout(rx.airTimer);
+  try{const v=await api('sdr/aircraft');rxPaintAir(v);if(v.running&&$('#receiver').classList.contains('active'))rx.airTimer=setTimeout(rxPollAir,2000);}catch(err){/* shown on next refresh */}
+}
+async function rxPoll433(){
+  try{
+    const v=await api('sdr/sensors');
+    $('#rx-433').innerHTML=v.devices.length?v.devices.map(d=>{
+      const vals=Object.entries(d).filter(([k])=>!['time','model','id','channel','mic','mod','freq','freq1','freq2','rssi','snr','noise'].includes(k)).map(([k,x])=>`${k.replace(/_/g,' ')} ${typeof x==='number'?Math.round(x*10)/10:x}`).join(' · ');
+      return record(`${d.model}${d.id!=null?' '+d.id:''}${d.channel!=null?' ch '+d.channel:''}`,vals,`<small>${clean(String(d.time||''))}</small>`);}).join(''):
+      empty(v.running?'Listening on 433.92 MHz. Sensors appear when they next transmit (most do every 30 to 60 seconds).':'Press Listen to hear 433 MHz sensors.');
+    if(v.running&&$('#receiver').classList.contains('active'))setTimeout(rxPoll433,3000);
+  }catch(err){/* ignore */}
+}
+async function rxLoadRecordings(){
+  try{
+    const r=await api('sdr/recordings');
+    $('#rx-recs-count').textContent=r.recordings.length?`${r.recordings.length} saved`:'';
+    $('#rx-recs').innerHTML=r.recordings.length?r.recordings.map(x=>record(x.name,`${x.when} · ${Math.round(x.seconds)} s · ${(x.bytes/1048576).toFixed(1)} MB`,'',
+      `<button class="btn slim" type="button" data-rx-download="${clean(x.name)}">Download</button><button class="btn slim" type="button" data-rx-delrec="${clean(x.name)}">Delete</button>`)).join(''):empty('Recordings of what you listen to are kept here, as WAV files.');
+  }catch(err){/* ignore */}
+}
+async function rxOpen(){
+  try{await rxLoadPresets();}catch(err){notice(err.message);}
+  await rxRefresh();
+  rxLoadRecordings();
+  if(rx.st&&rx.st.mode==='scan')rxPollScan();else api('sdr/scan').then(rxPaintScan).catch(()=>{});
+  if(rx.st&&rx.st.mode==='aircraft')rxPollAir();
+  if(rx.st&&rx.st.mode==='sensors')rxPoll433();
+}
+$('#rx-check').addEventListener('click',()=>rxRefresh(true));
+$('#rx-form').addEventListener('submit',e=>{e.preventDefault();const mhz=Number($('#rx-mhz').value);if(!(mhz>0))return notice('Enter a frequency in MHz, for example 476.525');rxListen(Math.round(mhz*1e6),$('#rx-modesel').value);});
+$('#rx-mhz').addEventListener('input',()=>{const mhz=Number($('#rx-mhz').value);if(mhz>0&&!rx.modeTouched)$('#rx-modesel').value=rxGuessMode(mhz);});
+$('#rx-modesel').addEventListener('change',()=>{rx.modeTouched=true;});
+$('#rx-stop').addEventListener('click',async()=>{rxStopAudio();try{rxPaint(await api('sdr/stop','POST',{}));}catch(err){notice(err.message);}rxLoadRecordings();});
+$('#rx-record').addEventListener('click',async()=>{try{const on=$('#rx-record').getAttribute('aria-pressed')!=='true';await api('sdr/record','POST',{on});if(!on)rxLoadRecordings();await rxRefresh();}catch(err){notice(err.message);}});
+$('#rx-volume').addEventListener('input',()=>{const v=Number($('#rx-volume').value);if(rx.audio.gain)rx.audio.gain.gain.value=(v/100)**2;store('blackbox_rx_volume',v);});
+$('#rx-volume').value=stored('blackbox_rx_volume',70)??70;
+$('#rx-squelch').addEventListener('input',()=>{const v=Number($('#rx-squelch').value);$('#rx-squelch-out').textContent=v?String(v):'off';});
+$('#rx-squelch').addEventListener('change',()=>rxApplySettings({squelch:Number($('#rx-squelch').value)}));
+$('#rx-gain').addEventListener('input',()=>{const v=Number($('#rx-gain').value);$('#rx-gain-out').textContent=v<0?'auto':v.toFixed(1)+' dB';});
+$('#rx-gain').addEventListener('change',()=>{const v=Number($('#rx-gain').value);rxApplySettings({gain:v<0?'auto':v});});
+$('#rx-ppm').addEventListener('change',()=>rxApplySettings({ppm:Math.round(Number($('#rx-ppm').value)||0)}));
+$('#rx-cb-go').addEventListener('click',()=>rxListen(Number($('#rx-cb').value),'nfm'));
+$('#rx-save-fav').addEventListener('click',async()=>{
+  const mhz=Number($('#rx-mhz').value);if(!(mhz>0))return notice('Tune a channel first.');
+  const name=prompt('Name for this channel',`${MHZ(Math.round(mhz*1e6))} MHz`);if(!name)return;
+  try{await api('sdr/favourites','POST',{name,mhz,mode:$('#rx-modesel').value});await rxRefresh();}catch(err){notice(err.message);}
+});
+$('#rx-scan-btn').addEventListener('click',async()=>{rxStopAudio();try{await api('sdr/scan','POST',{band:$('#rx-band').value});$('#rx-peaks').innerHTML='';rxPollScan();rxRefresh();}catch(err){notice(err.message);}});
+$('#rx-air-btn').addEventListener('click',async()=>{
+  rxStopAudio();
+  const me=myPosition(),body=me?{lat:me.lat,lon:me.lon}:{};
+  try{await api('sdr/aircraft','POST',body);await rxRefresh();rxPollAir();}catch(err){notice(err.message);}
+});
+$('#rx-433-btn').addEventListener('click',async()=>{rxStopAudio();try{await api('sdr/sensors','POST',{});await rxRefresh();rxPoll433();}catch(err){notice(err.message);}});
+// aircraft on the Map while tracking
+async function mapAircraft(){
+  clearTimeout(rx.mapAirTimer);
+  if(!$('#navigation').classList.contains('active')||!mapModule)return;
+  try{
+    const v=await api('sdr/aircraft');
+    mapModule.setAircraft(v.aircraft||[]);
+    if(v.running)rx.mapAirTimer=setTimeout(mapAircraft,2500);
+  }catch(err){/* the map works without the receiver */}
+}
 $('#custom-close').addEventListener('click',()=>{$('#armory-custom').hidden=true;});
 $('#custom-form').addEventListener('submit',async e=>{
   e.preventDefault();if(!customPart)return;
   const f=Object.fromEntries(new FormData(e.target));
   const params=Object.fromEntries(Object.entries(f).filter(([k])=>k.startsWith('p_')).map(([k,v])=>[k.slice(2),Number(v)]));
+  clearTimeout(customTimer);
   const btn=$('#custom-btn');btn.disabled=true;btn.textContent=f.printer?'Building and slicing…':'Building…';
   try{const name=await downloadPost('armory/render',{part:customPart.id,params,variant:f.variant||'',printer:f.printer||'',material:f.material});notice('Built '+name);}
   catch(err){notice(err.message);}
   finally{btn.disabled=false;btn.textContent='Build and download';}
 });
 $('#refresh-btn').addEventListener('click',refresh);
-$('#map-select').addEventListener('change',()=>showSelectedMap().catch(err=>notice(err.message)));
+$('#place-form').addEventListener('submit',e=>{e.preventDefault();searchPlaces($('#place-q').value);});
+$('#map-side-close').addEventListener('click',()=>{$('#map-side').hidden=true;$$('#nearby button').forEach(b=>b.classList.remove('active'));if(mapModule)mapModule.setResults([]);});
+$('#locate-btn').addEventListener('click',locateMe);
+$('#measure-btn').addEventListener('click',()=>{if(!mapModule)return;const on=mapModule.setMeasuring($('#measure-btn').getAttribute('aria-pressed')!=='true');$('#measure-btn').setAttribute('aria-pressed',String(on));$('#measure-bar').hidden=!on;if(on)mapModule.closePopup();});
+$('#measure-undo').addEventListener('click',()=>mapModule&&mapModule.undoMeasure());
+$('#measure-done').addEventListener('click',()=>{if(!mapModule)return;mapModule.setMeasuring(false);$('#measure-btn').setAttribute('aria-pressed','false');$('#measure-bar').hidden=true;});
+$('#flavor-btn').addEventListener('click',()=>{if(!mapModule)return;const f=mapModule.setFlavor(mapModule.getFlavor()==='dark'?'light':'dark');$('#flavor-btn').textContent=f==='dark'?'Light map':'Dark map';});
+$('#wp-from-centre').addEventListener('click',()=>{const c=mapModule&&mapModule.centre();if(!c)return notice('Open the map first.');const f=$('#waypoint-form');f.latitude.value=c.lat.toFixed(6);f.longitude.value=c.lon.toFixed(6);f.name.focus();});
+$('#wp-from-me').addEventListener('click',()=>{const me=myPosition();if(!me)return notice('Your position is not set yet: use My position on the map.');const f=$('#waypoint-form');f.latitude.value=me.lat.toFixed(6);f.longitude.value=me.lon.toFixed(6);f.name.focus();});
 $('#map-zoom-in').addEventListener('click',()=>{tileZoom=(tileZoom??12)+1;renderOfflineTiles();});
 $('#map-zoom-out').addEventListener('click',()=>{tileZoom=(tileZoom??12)-1;renderOfflineTiles();});
 $('#backup-btn').addEventListener('click',()=>fetchFile('backup','blackbox-backup.sqlite3').catch(e=>notice(e.message)));

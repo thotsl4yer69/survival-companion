@@ -1,0 +1,44 @@
+{
+  "id": "hex-key-handle",
+  "title": "Hex key T-handle",
+  "category": "repair",
+  "description": "Turns a loose L-shaped hex (Allen) key into a T-handle driver: the short leg sits in the hex socket, the long leg in the groove.",
+  "scad": "part.scad",
+  "params": {
+    "key_af": {
+      "label": "Hex key size (across flats)",
+      "unit": "mm",
+      "default": 5,
+      "min": 1.5,
+      "max": 10,
+      "step": 0.5,
+      "type": "number"
+    },
+    "handle_len": {
+      "label": "Handle length",
+      "unit": "mm",
+      "default": 90,
+      "min": 60,
+      "max": 120,
+      "step": 5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 14,
+      "min": 12,
+      "max": 20,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat, groove up. 4 walls, 50% infill. Press the key in; a drop of glue makes it permanent."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

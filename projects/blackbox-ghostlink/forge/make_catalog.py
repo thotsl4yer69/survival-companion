@@ -130,6 +130,19 @@ for i, asset, dest, sha, size, title in [
     ("rt-pmtiles-linux-x86_64", "go-pmtiles_1.31.2_Linux_x86_64.tar.gz", "runtimes/linux-amd64/go-pmtiles_1.31.2_Linux_x86_64.tar.gz", "3ed7dbf4ec2e6dfe5e25b6f70d1ffc932729f93c86db353bf514dd71010a312f", 17444324, "go-pmtiles 1.31.2 for x86-64 Linux"),
     ("rt-pmtiles-arm64", "go-pmtiles_1.31.2_Linux_arm64.tar.gz", "runtimes/linux-arm64/go-pmtiles_1.31.2_Linux_arm64.tar.gz", "f8bd47e7ea866863489cad588fbaf2f31f42e5821f7a03f009b3769f05801cb1", 15779781, "go-pmtiles 1.31.2 for the Orin (ARM64)")]:
     http(i, PM + asset, dest, title, "runtime", round(size / 1e9, 3), "BSD-3-Clause", "yes", "1.31.2", sha256=sha, size=size, pin_note=PMPIN)
+# --- the Receiver page: RTL-SDR tools for Windows (on the Orin they come from apt: rtl-sdr, rtl-433)
+OSMO = "https://ftp.osmocom.org/binaries/windows/rtl-sdr/"
+http("rt-rtlsdr-windows", OSMO + "rtl-sdr-64bit-20261018.zip", "runtimes/windows-amd64/rtl-sdr-64bit-20261018.zip",
+     "RTL-SDR tools for Windows: rtl_fm, rtl_power, rtl_adsb, rtl_test (Osmocom weekly build 2026-10-18; drives the RTL-SDR Blog V3 and V4)",
+     "runtime", 0.0004, "GPL-2.0-or-later (Osmocom rtl-sdr); LGPL-2.1-or-later (libusb)", "yes", "20261018",
+     sha256="e83ef0dfca15ef1789d8909526582dd591a212b3a3bcf045ca1253a0e737ed30", size=393478,
+     pin_note="Pinned 2026-11-30 from ftp.osmocom.org over TLS; Osmocom publishes no checksum file. Weekly builds are "
+              "pruned eventually: when this one goes, pin a newer rtl-sdr-64bit-YYYYMMDD.zip")
+R433 = "https://github.com/merbanan/rtl_433/releases/download/25.12/"
+http("rt-rtl433-windows", R433 + "rtl_433-win-x64-25.12.zip", "runtimes/windows-amd64/rtl_433-win-x64-25.12.zip",
+     "rtl_433 25.12 for Windows (decodes 433 MHz weather stations and sensors)", "runtime", 0.002, "GPL-2.0-or-later", "yes", "25.12",
+     sha256="ed42651d2a2a94f6419f7675955bd65449d8247e27822c65c363595b715b7de6", size=1806689,
+     pin_note="SHA-256 is GitHub's own release-asset digest, read from api.github.com over TLS on 2026-11-30")
 # --- raw OpenStreetMap data (for your own routing/rendering tools)
 GF = "https://download.geofabrik.de/australia-oceania/"
 http("maps-victoria-osm", GF + "australia/victoria-latest.osm.pbf", "maps/osm/victoria-latest.osm.pbf", "OpenStreetMap Victoria extract (source for offline maps)", "maps", 0.3,
@@ -145,7 +158,8 @@ profiles = {
    "zimgit-post-disaster", "zimgit-water", "zimgit-knots", "zimgit-medicine", "zimgit-food-preparation", "appropedia", "cd3wd", "ready-gov",
    "wikipedia-medicine", "mdwiki", "wikipedia-top", "ifixit", "se-outdoors", "se-ham", "se-mechanics", "worldfactbook",
    "ai-qwen3-4b-instruct", "ai-nomic-embed", "rt-ollama-arm64", "rt-ollama-jetpack6", "rt-ollama-windows", "rt-kiwix-aarch64", "rt-kiwix-windows",
-   "rt-pmtiles-windows", "rt-pmtiles-arm64", "map-world-z6", "map-australia-z10", "map-victoria-z15"]},
+   "rt-pmtiles-windows", "rt-pmtiles-arm64", "map-world-z6", "map-australia-z10", "map-victoria-z15",
+   "rt-rtlsdr-windows", "rt-rtl433-windows"]},
  "field": {"title": "Full field library (~140 GB, includes scout): all of Wikipedia (text), manuals, Stack Exchange, Gutenberg agriculture/tech/medicine, extra models", "extends": ["scout"], "items": [
    "wikipedia-nopic", "wikibooks", "wikivoyage", "energypedia", "gardenology", "armypubs", "irp-military-medicine", "medlineplus", "cdc-travel",
    "nhs-medicines", "librepathology", "libretexts-med", "se-diy", "se-electronics", "se-3dprinting", "se-gardening", "se-cooking", "se-homebrew",

@@ -1,0 +1,53 @@
+{
+  "id": "dipole-centre",
+  "title": "Wire dipole centre",
+  "category": "comms",
+  "description": "Centre insulator for a wire dipole: two wire anchors each side, a coax hole with cable-tie slots for strain relief, and a hanging hole. Makes a far better receive antenna for the RTL-SDR than the whip on a single band.",
+  "scad": "part.scad",
+  "params": {
+    "wire_d": {
+      "label": "Antenna wire diameter",
+      "unit": "mm",
+      "default": 2,
+      "min": 1,
+      "max": 4,
+      "step": 0.1,
+      "type": "number"
+    },
+    "coax_d": {
+      "label": "Coax diameter",
+      "unit": "mm",
+      "default": 5,
+      "min": 2.5,
+      "max": 11,
+      "step": 0.1,
+      "type": "number"
+    },
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 80,
+      "min": 60,
+      "max": 140,
+      "step": 5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 6,
+      "min": 5,
+      "max": 10,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 4 walls, 40% infill. Each leg is about 71.3 / f(MHz) metres: 150 mm for UHF CB (476 MHz), 455 mm for marine 16 (156.8 MHz), 587 mm for 121.5 MHz air band."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

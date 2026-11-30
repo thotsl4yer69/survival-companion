@@ -66,6 +66,7 @@ only or other our ours out over own same she should so some such than that the t
 these they this those through to too under until up upon us very was we were what when where which while who
 whom why will with would you your yours yourself tell explain please need want know way ways best thing things
 made make makes many much describe give list show
+won don isn doesn didn aren wasn weren shouldn couldn wouldn haven hasn hadn ll ve re
 """.split())
 WORD = re.compile(r"[^\W_]+", re.UNICODE)
 NUMBER = re.compile(r"\d+(?:[.,]\d+)?")
@@ -1344,8 +1345,12 @@ class LinkSigner:
         url = f"/library/c/{exp}/{mac}/{urllib.parse.quote(book, safe='')}/{path}"
         return url + (f"#page={int(page)}" if page else "")
 
-    def file_url(self, rel: str, page: Optional[int] = None, ttl: Optional[int] = None) -> str:
+    def file_url(self, rel: str, page: Optional[int] = None, ttl: Optional[int] = None, stable: int = 0) -> str:
+        """stable: round the expiry down to this many seconds, so the same link comes back for that long
+        (a map page that asks again does not reload every tile)."""
         exp = int(time.time() + (ttl or self.ttl))
+        if stable > 0:
+            exp -= exp % stable
         mac = self._mac("d:" + rel, exp)
         url = f"/library/d/{exp}/{mac}/{urllib.parse.quote(rel, safe='/')}"
         return url + (f"#page={int(page)}" if page else "")
@@ -1434,7 +1439,9 @@ SYSTEM_PROMPT = (
     "You are BLACKBOX, an offline field reference assistant. Answer the question from the numbered sources below. "
     "Use only facts stated in the sources. End every sentence with the number of the source it came from in square "
     "brackets, like [2]. Copy quantities, doses, times and temperatures exactly as written. Give a short practical "
-    "answer of at most 6 sentences. Never claim to be emergency services. Only if no source is relevant at all, "
+    "answer of at most 6 sentences. For injuries and illness, lead with the standard first-aid or medical steps the "
+    "sources give, and when to get medical help; mention a traditional or home remedy only if the question asks for "
+    "one, and call it that. Never claim to be emergency services. Only if no source is relevant at all, "
     "reply exactly: " + NOT_COVERED)
 
 
@@ -1630,7 +1637,7 @@ secure seek send set soak start stay stop store strain support take tie treat tr
 NARRATIVE = frozenset("i me my mine we our us he him his she her they them their".split())
 CHATTER = re.compile(r"(\b(asked|answered|edited|modified)\s+\w{3}\s+\d{1,2}\s*'\d\d|'\d\d at \d\d:\d\d|\bupvote|\bdownvote|"
                      r"\bthis question\b|\bthis answer\b|\bduplicate\b|\bstack exchange\b|\bhighest voted\b|"
-                     r"\bviewed [\d,.]+[k]? times\b|^\s*\d+\s+votes?\b)", re.I)
+                     r"\bviewed [\d,.]+[k]? times\b|^\s*\d+\s+votes?\b|\bback to (?:the )?(?:home page|list) of\b)", re.I)
 
 
 def text_kind(text: str) -> Tuple[float, float]:
@@ -1841,10 +1848,13 @@ class Library:
                 text_by_heading[heading] = []
             text_by_heading[heading].append(text)
         out = []
+        name = hit["title"]
+        if not name or re.match(r"(www\.|https?:)", name) or name.count("/") >= 2:   # a path, not a title
+            name = re.sub(r"\s*[-|]\s*[^-|]*$", "", title).strip() if title and " - " in title else (title or name)
         for heading in order:
             for chunk in split_passages("\n\n".join(text_by_heading[heading])):
                 if qterms & set(terms(chunk)):
-                    out.append(Passage("article", hit["title"] or title, hit["book_title"] or hit["book"], chunk,
+                    out.append(Passage("article", name, hit["book_title"] or hit["book"], chunk,
                                        {"kind": "zim", "book": hit["book"], "path": hit["path"]}, heading=heading))
         if not out and hit.get("snippet"):
             out.append(Passage("article", hit["title"], hit["book_title"] or hit["book"], hit["snippet"],

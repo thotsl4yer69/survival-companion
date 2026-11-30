@@ -1,0 +1,53 @@
+{
+  "id": "usb-dongle-holder",
+  "title": "USB dongle mast holder",
+  "category": "comms",
+  "description": "Sleeve that holds a USB dongle (RTL-SDR, LoRa or Wi-Fi stick) on a pole or mast with two cable ties, near its antenna. Vent slots keep an RTL-SDR from cooking in the sun. Measure your dongle; the defaults suit an RTL-SDR Blog V4.",
+  "scad": "part.scad",
+  "params": {
+    "dongle_w": {
+      "label": "Dongle width",
+      "unit": "mm",
+      "default": 25.5,
+      "min": 12,
+      "max": 40,
+      "step": 0.5,
+      "type": "number"
+    },
+    "dongle_h": {
+      "label": "Dongle thickness",
+      "unit": "mm",
+      "default": 13.5,
+      "min": 6,
+      "max": 25,
+      "step": 0.5,
+      "type": "number"
+    },
+    "length": {
+      "label": "Sleeve length",
+      "unit": "mm",
+      "default": 50,
+      "min": 25,
+      "max": 90,
+      "step": 5,
+      "type": "number"
+    },
+    "pole_d": {
+      "label": "Pole diameter",
+      "unit": "mm",
+      "default": 25,
+      "min": 12,
+      "max": 50,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print standing on one end as modelled. 3 walls, 25% infill. Use UV-resistant ties; point the open end down so rain drains."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

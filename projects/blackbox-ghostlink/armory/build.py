@@ -276,9 +276,14 @@ def fits(report: dict, printer: dict) -> bool:
     return all(report["bbox_mm"][i] <= printer["bed_mm"][i] - (2 if i < 2 else 0) for i in range(3))
 
 
-def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 270)) -> None:
-    """Shaded isometric preview rendered in pure Python (no OpenGL needed), written as an RGBA PNG."""
-    w, h = size
+def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (480, 360)) -> None:
+    """Shaded isometric preview in pure Python (no OpenGL needed), written as an RGBA PNG.
+
+    Rendered at twice the size and averaged down (anti-aliasing), lit by a key and a fill light, with dark
+    outlines where depth jumps (silhouettes) or the surface folds (creases), so small features read clearly.
+    """
+    ss = 2
+    w, h = size[0] * ss, size[1] * ss
     az, el = math.radians(-45), math.radians(32)
     ca, sa, ce, se = math.cos(az), math.sin(az), math.cos(el), math.sin(el)
 
@@ -291,13 +296,14 @@ def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 2
     ys = [p[1] for t in vt for p in t]
     if not xs:
         raise ArmoryError("empty mesh")
-    span = max(max(xs) - min(xs), max(ys) - min(ys), 1e-6)
-    scale = 0.86 * min(w, h) / span
+    span_x, span_y = max(xs) - min(xs), max(ys) - min(ys)
+    scale = 0.88 * min(w / max(span_x, 1e-6), h / max(span_y, 1e-6))
     cx, cy = (max(xs) + min(xs)) / 2, (max(ys) + min(ys)) / 2
-    zbuf = [-math.inf] * (w * h)
-    rgba = bytearray(w * h * 4)
-    light = (0.35, 0.55, 0.76)
-    base = (156, 225, 175)
+    n = w * h
+    zbuf = [-math.inf] * n
+    shade_buf = [0.0] * n
+    nrm = [None] * n
+    key, fill = (0.42, 0.62, 0.66), (-0.7, 0.15, 0.7)
     for t in vt:
         (x0, y0, z0), (x1, y1, z1), (x2, y2, z2) = t
         ux, uy, uz = x1 - x0, y1 - y0, z1 - z0
@@ -306,8 +312,9 @@ def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 2
         norm = math.sqrt(nx * nx + ny * ny + nz * nz) or 1.0
         if nz <= 0:
             continue                                         # facing away
-        shade = 0.28 + 0.72 * max(0.0, (nx * light[0] + ny * light[1] + nz * light[2]) / norm)
-        color = bytes((int(base[0] * shade), int(base[1] * shade), int(base[2] * shade), 255))
+        nx, ny, nz = nx / norm, ny / norm, nz / norm
+        shade = 0.30 + 0.58 * max(0.0, nx * key[0] + ny * key[1] + nz * key[2]) + 0.22 * max(0.0, nx * fill[0] + ny * fill[1] + nz * fill[2])
+        normal = (nx, ny, nz)
         px = [((x - cx) * scale + w / 2, h / 2 - (y - cy) * scale) for x, y, _ in t]
         zs = (z0, z1, z2)
         minx, maxx = max(int(min(p[0] for p in px)), 0), min(int(max(p[0] for p in px)) + 1, w - 1)
@@ -327,9 +334,59 @@ def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 2
                 if w0 < 0 or w1 < 0 or w2 < 0:
                     continue
                 z = w0 * zs[0] + w1 * zs[1] + w2 * zs[2]
-                if z > zbuf[row + pxl]:
-                    zbuf[row + pxl] = z
-                    rgba[(row + pxl) * 4:(row + pxl) * 4 + 4] = color
+                i = row + pxl
+                if z > zbuf[i]:
+                    zbuf[i] = z
+                    shade_buf[i] = shade
+                    nrm[i] = normal
+    # outlines: a jump in depth (silhouette, overlap) or a fold of more than ~35 degrees
+    step = 2.2 / scale                                       # about two pixels of depth, in model units
+    edge = bytearray(n)
+    for py in range(1, h - 1):
+        row = py * w
+        for pxl in range(1, w - 1):
+            i = row + pxl
+            zi = zbuf[i]
+            if zi == -math.inf:
+                continue
+            ni = nrm[i]
+            for j in (i - 1, i + 1, i - w, i + w):
+                zj = zbuf[j]
+                if zj == -math.inf or abs(zj - zi) > step * 4:
+                    edge[i] = 1
+                    break
+                nj = nrm[j]
+                if ni[0] * nj[0] + ni[1] * nj[1] + ni[2] * nj[2] < 0.82:
+                    edge[i] = 1
+                    break
+    base, ink = (222, 214, 196), (38, 46, 42)
+    W, H = size
+    rgba = bytearray(W * H * 4)
+    for oy in range(H):
+        for ox in range(W):
+            r = g = b = a = 0.0
+            for dy in range(ss):
+                row = (oy * ss + dy) * w
+                for dx in range(ss):
+                    i = row + ox * ss + dx
+                    if zbuf[i] == -math.inf:
+                        continue
+                    if edge[i]:
+                        c = ink
+                    else:
+                        sh = shade_buf[i]
+                        c = (base[0] * sh, base[1] * sh, base[2] * sh)
+                    r += c[0]
+                    g += c[1]
+                    b += c[2]
+                    a += 1
+            if a:
+                o = (oy * W + ox) * 4
+                rgba[o] = min(255, int(r / a))
+                rgba[o + 1] = min(255, int(g / a))
+                rgba[o + 2] = min(255, int(b / a))
+                rgba[o + 3] = int(255 * a / (ss * ss))
+    w, h = W, H
     raw = b"".join(b"\x00" + bytes(rgba[y * w * 4:(y + 1) * w * 4]) for y in range(h))
 
     def chunk(kind, payload):
@@ -338,6 +395,86 @@ def preview_png(tris: List[Triangle], out: Path, size: Tuple[int, int] = (360, 2
            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_bytes(png)
+
+
+# --------------------------------------------------------------------------- bundled previews
+
+PREVIEWS = HERE / "previews"
+PREVIEW_NAME = re.compile(r"^[a-z0-9-]+(--[a-z0-9-]+)?\.png$")
+
+
+def part_sources(spec: dict) -> List[Path]:
+    """Every file a part's shape depends on: its folder, plus files its SCAD pulls in with use/include."""
+    folder = spec["_scad"].parent
+    files = sorted(p for p in folder.iterdir() if p.is_file() and p.suffix in (".json", ".scad"))
+    for m in re.finditer(r"(?:use|include)\s*<([^>]+)>", spec["_scad"].read_text(encoding="utf-8")):
+        target = (folder / m.group(1)).resolve()
+        if target.is_file():
+            files.append(target)
+    return files
+
+
+def source_digest(spec: dict) -> str:
+    h = hashlib.sha256()
+    for f in part_sources(spec):
+        h.update(f.name.encode() + b"\0" + f.read_bytes().replace(b"\r\n", b"\n") + b"\0")
+    return h.hexdigest()
+
+
+def preview_name(spec: dict, variant: str) -> str:
+    return f"{spec['id']}--{variant}.png" if variant else f"{spec['id']}.png"
+
+
+def bundle_previews(part_ids: Optional[List[str]] = None, out: Path = PREVIEWS, log=print) -> dict:
+    """Render every part (and piece) at its default size into out/ and record what each image was made from,
+    so the page shows every part before the Vault build and a test notices a stale image."""
+    parts = load_parts()
+    index_path = out / "index.json"
+    try:
+        index = json.loads(index_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        index = {}
+    chosen = part_ids or sorted(parts)
+    out.mkdir(parents=True, exist_ok=True)
+    for pid in chosen:
+        spec = parts[pid]
+        defaults = {k: float(v["default"]) for k, v in (spec.get("params") or {}).items()}
+        entry = {"source": source_digest(spec), "pieces": {}}
+        for variant in variants(spec):
+            with tempfile.TemporaryDirectory(prefix="armory-preview-") as tmp:
+                stl = Path(tmp) / "x.stl"
+                rep = render(spec, defaults, stl, variant=variant["id"])
+                name = preview_name(spec, variant["id"])
+                preview_png(read_stl(stl), out / name)
+            entry["pieces"][variant["id"]] = {"png": name, "bbox_mm": rep["bbox_mm"],
+                                              "volume_cm3": round(rep["volume_mm3"] / 1000, 1)}
+            log(f"  {name}: {rep['bbox_mm']} mm")
+        index[pid] = entry
+    for stale in [k for k in index if k not in parts]:
+        del index[stale]
+    index_path.write_text(json.dumps(index, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    keep = {piece["png"] for e in index.values() for piece in e["pieces"].values()}
+    for png in out.glob("*.png"):
+        if png.name not in keep:
+            png.unlink()
+    return index
+
+
+def bundled_previews() -> dict:
+    try:
+        return json.loads((PREVIEWS / "index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def preview_bytes(spec: dict, params: Dict[str, float], variant: str = "", timeout: int = 120) -> Tuple[bytes, dict]:
+    """A PNG of a part at the given parameters (for the Customise panel)."""
+    with tempfile.TemporaryDirectory(prefix="armory-live-") as tmp:
+        stl = Path(tmp) / "x.stl"
+        rep = render(spec, params, stl, variant=variant, timeout=timeout)
+        png = Path(tmp) / "x.png"
+        preview_png(read_stl(stl), png)
+        return png.read_bytes(), rep
 
 
 # --------------------------------------------------------------------------- slicing
@@ -613,6 +750,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(prog="armory", description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("list", help="list the parts")
+    pv = sub.add_parser("previews", help="re-render the bundled preview images (armory/previews)")
+    pv.add_argument("parts", nargs="*")
     check = sub.add_parser("check", help="render every part at default, minimum and maximum parameters")
     check.add_argument("parts", nargs="*")
     b = sub.add_parser("build", help="STL + preview + G-code for every part")
@@ -635,6 +774,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             for pid, spec in load_parts().items():
                 params = ", ".join(f"{k}={v['default']}{v.get('unit', '')}" for k, v in (spec.get("params") or {}).items())
                 print(f"{pid:22} {spec['category']:10} {spec['title']}  [{params}]")
+            return 0
+        if args.cmd == "previews":
+            bundle_previews(args.parts or None)
             return 0
         if args.cmd == "check":
             parts = load_parts()

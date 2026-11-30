@@ -40,7 +40,14 @@ if (( STAGE_ONLY )); then
 fi
 id blackbox &>/dev/null || useradd --system --create-home --home-dir /var/lib/blackbox --shell /usr/sbin/nologin blackbox
 chown -R blackbox:blackbox /var/lib/blackbox
-for group in video render; do getent group "$group" >/dev/null && usermod -aG "$group" blackbox; done
+for group in video render plugdev; do getent group "$group" >/dev/null && usermod -aG "$group" blackbox; done
+# Receiver (RTL-SDR, receive only): the tools from the distribution, and the dongle kept off the TV-tuner driver.
+if command -v apt-get >/dev/null; then
+  apt-get install -y --no-install-recommends rtl-sdr rtl-433 \
+    || echo 'rtl-sdr/rtl-433 not installed (offline?): the Receiver page will say what is missing.'
+fi
+install -m 0644 "$ROOT/deploy/blacklist-rtlsdr.conf" /etc/modprobe.d/blacklist-rtlsdr.conf
+modprobe -r dvb_usb_rtl28xxu 2>/dev/null || true
 systemctl daemon-reload
 systemctl enable blackbox.service
 if grep -Eq '^BLACKBOX_VAULT=.+' /etc/blackbox/blackbox.env; then

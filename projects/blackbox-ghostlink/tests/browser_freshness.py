@@ -54,12 +54,12 @@ def main():
                 page.fill('#token-field', TOKEN)
                 page.click('#auth-form button')
                 page.wait_for_selector('#m-service:text-is("Online")')
-                page.click('[data-tab="navigation"]')
+                page.click('.navitem[data-tab="navigation"]')
                 page.wait_for_selector('#map-status:has-text("MB")', timeout=120000)
                 page.fill('#waypoint-form input[name=name]', 'Fresh point')
                 page.fill('#waypoint-form input[name=latitude]', '-36.755')
                 page.fill('#waypoint-form input[name=longitude]', '144.265')
-                page.click('#waypoint-form button')
+                page.click('#waypoint-form button[type=submit]')
                 page.locator('#waypoint-list').get_by_text('Fresh point', exact=True).wait_for()
                 for _ in range(50):
                     if page.evaluate("async () => (await import('/map.js')).state().waypointCount") == 1:
@@ -78,10 +78,10 @@ def main():
                 # A refreshed signed URL for the same map must replace the old source.
                 changed = page.evaluate("""async () => {const m=await import('/map.js'); const old=m.state().sourceUrl;
                     const c=await (await fetch('/api/maps',{headers:{Authorization:'Bearer '+sessionStorage.getItem('blackbox_access_token')}})).json();
-                    c.maps[0].url += '&renewed=1'; await m.show(document.querySelector('#vector-map'), c.maps[0], c, []);
+                    c.maps[0].url += '&renewed=1'; await m.show(document.querySelector('#vector-map'), c, []);
                     return m.state().sourceUrl !== old; }""")
                 assert changed, 'renewed map URL was not applied'
-                page.click('[data-tab="guides"]')
+                page.click('.navitem[data-tab="guides"]')
                 page.wait_for_selector('#doc-list li a')
                 page.fill('#doc-filter input[name=q]', 'generator')
                 page.wait_for_timeout(400)
@@ -89,7 +89,7 @@ def main():
                 page.wait_for_timeout(2500)
                 assert 'Giardia field manual' in page.inner_text('#doc-list'), page.inner_text('#doc-list')
                 assert 'Generator manual' not in page.inner_text('#doc-list')
-                page.click('[data-tab="overview"]')
+                page.click('.navitem[data-tab="overview"]')
                 page.route('**/api/telemetry', lambda route: route.abort())
                 page.click('#refresh-btn')
                 page.wait_for_selector('#freshness[data-state="error"]')

@@ -1,0 +1,44 @@
+{
+  "id": "zipper-pull",
+  "title": "Zipper pull",
+  "category": "repair",
+  "description": "Replacement pull for a broken zip slider on a tent, pack or jacket. Thread a split ring or cord through the hole.",
+  "scad": "part.scad",
+  "params": {
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 30,
+      "min": 20,
+      "max": 50,
+      "step": 1,
+      "type": "number"
+    },
+    "hole_d": {
+      "label": "Hole diameter",
+      "unit": "mm",
+      "default": 3,
+      "min": 2,
+      "max": 5,
+      "step": 0.1,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 3,
+      "min": 2,
+      "max": 5,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 100% infill."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

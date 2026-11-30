@@ -1,0 +1,500 @@
+{
+ "accessory-clip": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     50.0,
+     30.0,
+     6.0
+    ],
+    "png": "accessory-clip.png",
+    "volume_cm3": 3.2
+   }
+  },
+  "source": "ad986cd1debf2b1d8f63d24f2ddd726a3bd62e5a299a651848a390ad2454cd07"
+ },
+ "antenna-mast-clamp": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     74.49,
+     24.0,
+     13.5
+    ],
+    "png": "antenna-mast-clamp.png",
+    "volume_cm3": 13.5
+   }
+  },
+  "source": "dc9a6ef2343db4244943e33dfb48444823c1f45528e25539b8d1918a49ea1149"
+ },
+ "battery-caddy": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     71.6,
+     38.2,
+     21.59
+    ],
+    "png": "battery-caddy.png",
+    "volume_cm3": 30.4
+   }
+  },
+  "source": "01710cb5177bcdf4d2a664501d6c8d4d0a46279d734f7608b87c00be9346774e"
+ },
+ "bottle-hanger": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     40.33,
+     65.76,
+     5.0
+    ],
+    "png": "bottle-hanger.png",
+    "volume_cm3": 2.6
+   }
+  },
+  "source": "913243a728ad5d5527fdd8d85df610c6f6806c8eda21ae85482b810ff5b5be4a"
+ },
+ "cable-comb": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     62.8,
+     11.32,
+     8.0
+    ],
+    "png": "cable-comb.png",
+    "volume_cm3": 2.6
+   }
+  },
+  "source": "16062f3693d10917d889e37fcd638cb6a785f747d1277782e783b6628993dfea"
+ },
+ "cable-winder": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     120.0,
+     60.0,
+     5.0
+    ],
+    "png": "cable-winder.png",
+    "volume_cm3": 30.2
+   }
+  },
+  "source": "f8f7ae95d7c160db29a6219acd0b4f307a40db3b2922949841c697590e9f4b5e"
+ },
+ "cell-holder-18650": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     71.3,
+     82.8,
+     12.23
+    ],
+    "png": "cell-holder-18650.png",
+    "volume_cm3": 28.4
+   }
+  },
+  "source": "caa97ef6bc0443803b24f4f21c2a002264a67de94014a492527e85e90245b598"
+ },
+ "control-knob": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     27.13,
+     27.17,
+     16.0
+    ],
+    "png": "control-knob.png",
+    "volume_cm3": 8.6
+   }
+  },
+  "source": "9fed649308e96fc3811de405918daa5d860347d27066ad1bd5e10ac3448587f4"
+ },
+ "dipole-centre": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     80.0,
+     40.0,
+     6.0
+    ],
+    "png": "dipole-centre.png",
+    "volume_cm3": 10.1
+   }
+  },
+  "source": "075a128f566b67e64e83379f5d56a89a939f57700d759195789484c1222487e3"
+ },
+ "door-wedge": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     120.0,
+     25.37,
+     40.0
+    ],
+    "png": "door-wedge.png",
+    "volume_cm3": 64.7
+   }
+  },
+  "source": "38bb8653a9b1d4eac8ebe02567a8a39e9fee1f6c328a58aee39c0efe3f66aefc"
+ },
+ "end-insulator": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     60.0,
+     18.0,
+     8.0
+    ],
+    "png": "end-insulator.png",
+    "volume_cm3": 5.9
+   }
+  },
+  "source": "5509caa457d7c29c771becb141de8e58f024929a5bfd542afd1ede34fb861c47"
+ },
+ "field-node-case": {
+  "pieces": {
+   "base": {
+    "bbox_mm": [
+     102.8,
+     66.8,
+     33.0
+    ],
+    "png": "field-node-case--base.png",
+    "volume_cm3": 42.4
+   },
+   "lid": {
+    "bbox_mm": [
+     107.6,
+     71.6,
+     10.8
+    ],
+    "png": "field-node-case--lid.png",
+    "volume_cm3": 27.3
+   }
+  },
+  "source": "49277f8deced3114502ab802daf054cfdbc009a259ba71dae0648b2c6321ca3b"
+ },
+ "finger-splint": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     25.0,
+     16.28,
+     44.61
+    ],
+    "png": "finger-splint.png",
+    "volume_cm3": 3.4
+   }
+  },
+  "source": "28916bd0cc49704b2b417930d8a81346a7e4ba183e7e7a175a8a35225567cfce"
+ },
+ "funnel": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     110.0,
+     110.0,
+     87.0
+    ],
+    "png": "funnel.png",
+    "volume_cm3": 29.1
+   }
+  },
+  "source": "f963adbea9960fac2d21d64b0acdff3f466bfc3d7726936c124aa475a62c39e8"
+ },
+ "guy-line-tensioner": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     28.8,
+     11.6,
+     5.0
+    ],
+    "png": "guy-line-tensioner.png",
+    "volume_cm3": 1.3
+   }
+  },
+  "source": "39b65b34a80e3a5a163b9f15633f6bf7718d03e431ee9811a88b9ab0d4804be3"
+ },
+ "hex-key-handle": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     90.0,
+     25.0,
+     14.0
+    ],
+    "png": "hex-key-handle.png",
+    "volume_cm3": 28.1
+   }
+  },
+  "source": "e449db4986bcece43d0e636c5f4435d89da6cfb9f904066df4dca4165cc370ec"
+ },
+ "hose-barb-coupler": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     17.8,
+     17.8,
+     40.02
+    ],
+    "png": "hose-barb-coupler.png",
+    "volume_cm3": 2.7
+   }
+  },
+  "source": "fd10a1732625b3f686410746443d49e4cc3d2f0cfd7dbcdf1aa99cc7a936441e"
+ },
+ "jetson-open-tray": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     119.8,
+     108.8,
+     17.0
+    ],
+    "png": "jetson-open-tray.png",
+    "volume_cm3": 48.9
+   }
+  },
+  "source": "49277f8deced3114502ab802daf054cfdbc009a259ba71dae0648b2c6321ca3b"
+ },
+ "line-cleat": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     80.0,
+     17.2,
+     12.0
+    ],
+    "png": "line-cleat.png",
+    "volume_cm3": 9.2
+   }
+  },
+  "source": "3cce0370d2a4517f67c60a778a29c6a4faa2d7b9e762a697536607a8f84dc0b1"
+ },
+ "map-romer": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     90.0,
+     60.0,
+     2.0
+    ],
+    "png": "map-romer.png",
+    "volume_cm3": 10.7
+   }
+  },
+  "source": "533afaa29a96ef8ac5177ddd5e0207df3a8ec49df15b7824cc1e1cd2ce52b8e8"
+ },
+ "pill-box": {
+  "pieces": {
+   "box": {
+    "bbox_mm": [
+     152.8,
+     23.2,
+     17.6
+    ],
+    "png": "pill-box--box.png",
+    "volume_cm3": 17.8
+   },
+   "lid": {
+    "bbox_mm": [
+     156.5,
+     26.9,
+     7.6
+    ],
+    "png": "pill-box--lid.png",
+    "volume_cm3": 10.1
+   }
+  },
+  "source": "e2c82e957425ba5ccb15c142a950a86877f85d3d38f512c3aa919ae7e834f0a8"
+ },
+ "pipe-clip": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     53.2,
+     22.3,
+     12.0
+    ],
+    "png": "pipe-clip.png",
+    "volume_cm3": 3.3
+   }
+  },
+  "source": "5b454bacbf378776fd6d9f65fa8c2931fe96ee7f1d15d3eee020ca00bee33919"
+ },
+ "pot-hook": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     35.0,
+     65.0,
+     6.0
+    ],
+    "png": "pot-hook.png",
+    "volume_cm3": 4.7
+   }
+  },
+  "source": "6396eca511383e5f41521ecaf94a6641c3a60f9e5fe9588b6e199d3f07b352d2"
+ },
+ "project-box": {
+  "pieces": {
+   "base": {
+    "bbox_mm": [
+     84.8,
+     54.8,
+     32.4
+    ],
+    "png": "project-box--base.png",
+    "volume_cm3": 33.1
+   },
+   "lid": {
+    "bbox_mm": [
+     84.8,
+     54.8,
+     5.39
+    ],
+    "png": "project-box--lid.png",
+    "volume_cm3": 11.9
+   }
+  },
+  "source": "ab225d5f1fcc2d915f06ec3cf322c94416275170bd3dd66d2a40ed9dc62c1503"
+ },
+ "ration-scoop": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     156.25,
+     68.25,
+     40.95
+    ],
+    "png": "ration-scoop.png",
+    "volume_cm3": 34.2
+   }
+  },
+  "source": "583be7567c4baa50ab75754204ebb376895108421d049cda7c73d72e694ac44c"
+ },
+ "sma-bulkhead-plate": {
+  "pieces": {
+   "bracket": {
+    "bbox_mm": [
+     36.0,
+     24.0,
+     24.0
+    ],
+    "png": "sma-bulkhead-plate--bracket.png",
+    "volume_cm3": 5.0
+   },
+   "flat": {
+    "bbox_mm": [
+     36.0,
+     24.0,
+     3.0
+    ],
+    "png": "sma-bulkhead-plate--flat.png",
+    "volume_cm3": 2.4
+   }
+  },
+  "source": "613779ce15039a64b3239a5faa4cf38047cde50e7a724ca0caca9fbefab8b00c"
+ },
+ "solar-tilt-foot": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     90.0,
+     67.82,
+     30.0
+    ],
+    "png": "solar-tilt-foot.png",
+    "volume_cm3": 85.7
+   }
+  },
+  "source": "72c91079eb8a5283ddb3b84a9c6b149322d7004b97af44a71105bf3aea89a119"
+ },
+ "tarp-toggle": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     50.0,
+     14.0,
+     8.0
+    ],
+    "png": "tarp-toggle.png",
+    "volume_cm3": 3.8
+   }
+  },
+  "source": "c91026b9adc508093f90cd7e62def7194c13dc070d27f0e9fd633887b344ae35"
+ },
+ "tent-pole-splint": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     13.0,
+     13.0,
+     100.0
+    ],
+    "png": "tent-pole-splint.png",
+    "volume_cm3": 6.8
+   }
+  },
+  "source": "e8e4a2af0c4937e374cb07d5f2a9ace76c033b3fc6adbe9582233470126a55ce"
+ },
+ "tent-stake": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     176.0,
+     28.0,
+     8.5
+    ],
+    "png": "tent-stake.png",
+    "volume_cm3": 13.6
+   }
+  },
+  "source": "034e431e655c5dd9555540b866bbc2bcc8b8d537857270879715b07f618941c2"
+ },
+ "usb-dongle-holder": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     30.7,
+     27.69,
+     50.0
+    ],
+    "png": "usb-dongle-holder.png",
+    "volume_cm3": 21.0
+   }
+  },
+  "source": "71f87cb379507eaf617c072b0a34fb36cf17838d8c5daaece57c88f6f8e8e6b9"
+ },
+ "wall-hook": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     36.0,
+     78.0,
+     20.0
+    ],
+    "png": "wall-hook.png",
+    "volume_cm3": 16.4
+   }
+  },
+  "source": "7d9d5f3b724c8f6744a92c343a3aa127496aacd806a338cc329c759006278dab"
+ },
+ "zipper-pull": {
+  "pieces": {
+   "": {
+    "bbox_mm": [
+     30.0,
+     10.3,
+     3.0
+    ],
+    "png": "zipper-pull.png",
+    "volume_cm3": 0.7
+   }
+  },
+  "source": "bc4884f4eb21e46293ad3fe7a3214d9e8c7308d92eef27e384c32c6bc28f08b4"
+ }
+}

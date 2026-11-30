@@ -10,7 +10,9 @@ import ipaddress
 import json
 import math
 import os
+import queue
 import re
+import shutil
 import socket
 import ssl
 import node_identity
@@ -33,9 +35,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import library  # noqa: E402  (FIELD-KNOWLEDGE: Vault retrieval, cited answers, signed source links)
 import guides  # noqa: E402  (GUIDES: the library by topic, every document A to Z)
+import places  # noqa: E402  (MAP: offline place search built from the Vault's own maps)
+import sdr  # noqa: E402  (RECEIVER: a USB RTL-SDR dongle, receive only)
 from armory import build as armory  # noqa: E402  (ARMORY: parametric survival prints)
 
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 VENDOR = ROOT / "vendor"
 VENDOR_TYPES = {".mjs": "application/javascript", ".js": "application/javascript", ".css": "text/css",
                 ".pbf": "application/x-protobuf", ".png": "image/png", ".json": "application/json",
@@ -471,8 +475,12 @@ class Blackbox:
         key = hashlib.sha256(b"blackbox-library-links-v1\0" + self.token.encode("utf-8")).digest() if self.token else os.urandom(32)
         self.links = library.LinkSigner(key)
         self.armory_slot = threading.BoundedSemaphore(1)
+        self.preview_slot = threading.BoundedSemaphore(1)    # live previews never queue behind a long build
         self.answers = library.AskJobs(self.library)
         self.guides = guides.Guides(self.library, self.link_for)
+        places_db = os.environ.get("BLACKBOX_PLACES_DB") or str(self.store.path.with_name("places.sqlite3"))
+        self.places = places.Places(Path(places_db), self.vault_maps)
+        self.receiver = sdr.Receiver(Path(os.environ.get("BLACKBOX_STATE_DIR") or self.store.path.parent))
         self._armory_build = {"state": "idle"}
         self._armory_build_lock = threading.Lock()
 
@@ -543,9 +551,13 @@ class Blackbox:
                 parts.append({k: spec.get(k) for k in ("id", "title", "category", "description", "licence",
                                                        "commercial", "author", "version", "params", "print")}
                              | {"outputs": [], "customisable": True})
+        bundled = armory.bundled_previews()
         for part in parts:
             part["variants"] = [v["id"] for v in armory.variants(local[part["id"]])] if part["id"] in local else []
             part["customisable"] = part["id"] in local
+            pieces = (bundled.get(part["id"]) or {}).get("pieces") or {}
+            part["pictures"] = [{"variant": v, "url": "/armory/previews/" + piece["png"], "bbox_mm": piece.get("bbox_mm"),
+                                 "volume_cm3": piece.get("volume_cm3")} for v, piece in sorted(pieces.items())]
         user = [{"path": rel, "name": rel.split("/", 2)[-1], "size": rec.get("size", 0), "url": self.links.file_url(rel)}
                 for rel, rec in sorted(records.items()) if rel.startswith("armory/user/")]
         return {"published": published, "built_utc": manifest.get("built_utc", ""),
@@ -622,6 +634,25 @@ class Blackbox:
         with self._armory_build_lock:
             state.update(outcome, ended=time.monotonic())
 
+    def armory_preview(self, data):
+        """PNG of a part at custom parameters, for the Customise panel. Returns (png bytes, mesh report)."""
+        parts = armory.load_parts()
+        part_id = data.get("part")
+        if not isinstance(part_id, str) or part_id not in parts:
+            raise ValueError("Unknown part")
+        spec = parts[part_id]
+        params = {k: float(v["default"]) for k, v in (spec.get("params") or {}).items()}
+        params.update(armory.check_params(spec, data.get("params") or {}))
+        variant = data.get("variant", "") or ""
+        if variant not in [v["id"] for v in armory.variants(spec)]:
+            raise ValueError("Unknown variant")
+        if not self.preview_slot.acquire(timeout=20):
+            raise library.Busy("Another preview is still rendering")
+        try:
+            return armory.preview_bytes(spec, params, variant, timeout=90)
+        finally:
+            self.preview_slot.release()
+
     def armory_render(self, data):
         """Build a customised part on this machine. Returns (bytes, filename, content type)."""
         parts = armory.load_parts()
@@ -640,7 +671,7 @@ class Blackbox:
             raise ValueError("Unknown printer")
         if material not in armory.MATERIALS:
             raise ValueError("Unknown material")
-        if not self.armory_slot.acquire(timeout=1):
+        if not self.armory_slot.acquire(timeout=30):
             raise library.Busy("Another part is being built; try again in a minute")
         try:
             with tempfile.TemporaryDirectory(prefix="armory-") as tmp:
@@ -656,6 +687,48 @@ class Blackbox:
                 return gcode.read_bytes(), gcode.name, "text/x-gcode", dict(report, slice=info)
         finally:
             self.armory_slot.release()
+
+    def vault_maps(self):
+        """Paths of the Vault's vector maps (PMTiles), for the place index."""
+        try:
+            _, records = self.library.files.load()
+        except (library.ServiceError, OSError, ValueError):
+            return []
+        out = []
+        for rel in sorted(records):
+            if rel.startswith("maps/") and rel.endswith(".pmtiles"):
+                path = self.library.files.resolve(rel, ("maps/",))
+                if path:
+                    out.append(Path(path))
+        return out
+
+    def place_query(self, query):
+        """GET /api/places?q=…&lat=…&lon=… (search) or ?near=hospital&lat=…&lon=… (nearest essentials)."""
+        qs = urllib.parse.parse_qs(query)
+        def number(name, lo, hi):
+            raw = (qs.get(name) or [""])[0].strip()
+            if not raw:
+                return None
+            try:
+                v = float(raw)
+            except ValueError:
+                raise ValueError(f"{name} must be a number") from None
+            if not (lo <= v <= hi) or not math.isfinite(v):
+                raise ValueError(f"{name} out of range")
+            return v
+        lat, lon = number("lat", -90, 90), number("lon", -180, 180)
+        if (lat is None) != (lon is None):
+            raise ValueError("lat and lon go together")
+        status = self.places.ensure()
+        near = (qs.get("near") or [""])[0].strip()
+        if near:
+            if lat is None:
+                raise ValueError("Nearest needs a position (lat and lon)")
+            out = self.places.nearest(near, lat, lon, limit=8)
+        else:
+            out = self.places.search((qs.get("q") or [""])[0], lat, lon, limit=12)
+        out["index"] = status
+        return out
 
     def maps_catalog(self):
         """Offline vector maps in the Vault (PMTiles), most detailed first, with long-lived signed links."""
@@ -678,7 +751,7 @@ class Blackbox:
             maps.append(dict(info, file=rel, size=records[rel].get("size", 0),
                              title=rel.rsplit("/", 1)[-1][:-8].replace("-", " ").replace("_", " "),
                              area=max(e - w, 0) * max(n - s, 0),
-                             url=self.links.file_url(rel, ttl=library.MAP_LINK_TTL)))
+                             url=self.links.file_url(rel, ttl=library.MAP_LINK_TTL, stable=3600)))
         maps.sort(key=lambda m: (-m.get("maxzoom", 0), m.get("area", 0)))
         return {"maps": maps, "glyphs": "/vendor/fonts/{fontstack}/{range}.pbf", "sprite": "/vendor/sprites/v4/dark",
                 "available": [] if any("error" not in m for m in maps) else catalogue_maps()}
@@ -1050,6 +1123,100 @@ def handler_factory():
             self._send(401,{"error":"Access token required"})
             return False
 
+        # ---- RECEIVER (RTL-SDR)
+        def _sdr_get(self, path):
+            rx=self.server.app.receiver
+            if path=="/api/sdr/status":return self._send(200,rx.status())
+            if path=="/api/sdr/presets":return self._send(200,sdr.presets())
+            if path=="/api/sdr/scan":return self._send(200,rx.scan_view())
+            if path=="/api/sdr/aircraft":return self._send(200,rx.aircraft_view())
+            if path=="/api/sdr/sensors":return self._send(200,rx.sensors_view())
+            if path=="/api/sdr/recordings":return self._send(200,{"recordings":rx.recordings()})
+            if path=="/api/sdr/audio":return self._sdr_audio(rx)
+            rec=re.fullmatch(r"/api/sdr/recordings/([^/]{1,120})",path)
+            if rec:
+                try:
+                    target=rx.recording_path(urllib.parse.unquote(rec.group(1)))
+                except sdr.SdrError as error:
+                    return self._send(404,{"error":str(error)})
+                size=target.stat().st_size
+                self._stream_headers(200,"audio/wav",size,{"Content-Disposition":disposition("attachment",target.name)})
+                try:
+                    with open(target,"rb") as f:
+                        shutil.copyfileobj(f,self.wfile,1<<16)
+                except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,socket.timeout):
+                    pass
+                return None
+            return self._send(404,{"error":"Not found"})
+
+        def _sdr_audio(self, rx):
+            """Live 16-bit mono PCM (little-endian) while the receiver listens; ends when it stops or retunes."""
+            try:
+                q,rate=rx.subscribe()
+            except sdr.SdrError as error:
+                return self._send(409,{"error":str(error)})
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type","application/octet-stream")
+                self.send_header("X-Sample-Rate",str(rate))
+                self.send_header("Cache-Control","no-store")
+                self.send_header("X-Content-Type-Options","nosniff")
+                self.end_headers()
+                self.close_connection=True
+                while True:
+                    try:
+                        chunk=q.get(timeout=5)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,socket.timeout,OSError):
+                pass
+            finally:
+                rx.unsubscribe(q)
+            return None
+
+        def _sdr_post(self, path, x):
+            rx=self.server.app.receiver
+            def number(name, lo, hi, *, required=True, cast=float):
+                v=x.get(name)
+                if v is None or v=="":
+                    if required:raise ValueError(f"{name} is required")
+                    return None
+                if isinstance(v,bool) or not isinstance(v,(int,float,str)):raise ValueError(f"{name} must be a number")
+                try:v=cast(float(v))
+                except (TypeError,ValueError):raise ValueError(f"{name} must be a number") from None
+                if not (lo<=v<=hi) or (isinstance(v,float) and not math.isfinite(v)):raise ValueError(f"{name} is out of range")
+                return v
+            if path=="/api/sdr/check":return self._send(200,rx.status(check=True))
+            if path=="/api/sdr/stop":
+                rx.stop();return self._send(200,rx.status())
+            if path=="/api/sdr/listen":
+                gain=x.get("gain")
+                if gain not in (None,"auto"):gain=number("gain",0,60)
+                detail=rx.listen(int(round(number("mhz",0.1,1766)*1e6)),str(x.get("mode") or "nfm"),
+                                 squelch=number("squelch",0,1000,required=False,cast=int),gain=gain,
+                                 ppm=number("ppm",-200,200,required=False,cast=int))
+                return self._send(200,detail)
+            if path=="/api/sdr/record":
+                on=x.get("on")
+                if type(on) is not bool:raise ValueError("on must be true or false")
+                return self._send(200,{"recording":rx.record(on)})
+            if path=="/api/sdr/scan":
+                band=str(x.get("band") or "")
+                if band:return self._send(202,rx.scan(band))
+                start=number("start_mhz",0.1,1766);stop=number("stop_mhz",0.1,1766)
+                step=number("step_khz",1,1000,required=False)
+                return self._send(202,rx.scan("",int(start*1e6),int(stop*1e6),int(step*1e3) if step else None))
+            if path=="/api/sdr/aircraft":
+                lat=number("lat",-90,90,required=False);lon=number("lon",-180,180,required=False)
+                return self._send(202,rx.track_aircraft((lat,lon) if lat is not None and lon is not None else None))
+            if path=="/api/sdr/sensors":return self._send(202,rx.listen_sensors())
+            if path=="/api/sdr/favourites":
+                return self._send(201,{"favourites":rx.add_favourite(x.get("name"),int(round(number("mhz",0.1,1766)*1e6)),str(x.get("mode") or ""))})
+            return self._send(404,{"error":"Not found"})
+
         def do_GET(self):
             p=urllib.parse.urlsplit(self.path)
             path=p.path
@@ -1061,6 +1228,15 @@ def handler_factory():
                 return self._send(200,target.read_bytes(),typ)
             if path=="/api/health":return self._send(200,{"ok":True,"version":VERSION})
             if path.startswith("/vendor/") or path=="/map.js": return self._static_vendor(path)
+            if path.startswith("/armory/previews/"):
+                name=path.rsplit("/",1)[-1]
+                target=armory.PREVIEWS/name
+                if not armory.PREVIEW_NAME.match(name) or not target.is_file():return self._send(404,{"error":"Not found"})
+                data=target.read_bytes()
+                self._stream_headers(200,"image/png",len(data))
+                try:self.wfile.write(data)
+                except (BrokenPipeError,ConnectionResetError):pass
+                return None
             if path.startswith("/library/"): return self._library_content(p.path)
             if not path.startswith("/api/"): return self._send(404,{"error":"Not found"})
             if not self._require(): return
@@ -1115,7 +1291,10 @@ def handler_factory():
                 if job:
                     view=app.answers.get(job.group(1))
                     return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
+                if path.startswith("/api/sdr/"):return self._sdr_get(path)
                 if path=="/api/maps":return self._send(200,app.maps_catalog())
+                if path=="/api/places":return self._send(200,app.place_query(p.query))
+                if path=="/api/places/status":return self._send(200,dict(app.places.ensure(),essentials=places.ESSENTIAL_LABELS))
                 if path=="/api/library/search":
                     q=urllib.parse.parse_qs(p.query).get("q",[""])[0]
                     return self._send(200,app.library_search(q))
@@ -1203,6 +1382,24 @@ def handler_factory():
                     use_model=x.get("use_model",False)
                     if type(use_model) is not bool:raise ValueError("use_model must be boolean")
                     return self._send(200,app.assist(x.get("question"),use_model))
+                if path=="/api/armory/preview":
+                    try:
+                        png,report=app.armory_preview(x)
+                    except armory.ToolMissing as error:
+                        return self._send(503,{"error":str(error)})
+                    except armory.ArmoryError as error:
+                        return self._send(400,{"error":str(error)[:300]})
+                    self.send_response(200)
+                    self.send_header("Content-Type","image/png")
+                    self.send_header("Content-Length",str(len(png)))
+                    self.send_header("Cache-Control","no-store")
+                    self.send_header("X-Content-Type-Options","nosniff")
+                    self.send_header("X-Part-Size",json.dumps({"bbox_mm":report["bbox_mm"],"volume_cm3":round(report["volume_mm3"]/1000,1),
+                                                              "fits":{k:armory.fits(report,v) for k,v in armory.load_printers().items()}}))
+                    self.end_headers()
+                    try:self.wfile.write(png)
+                    except (BrokenPipeError,ConnectionResetError):pass
+                    return None
                 if path=="/api/armory/render":
                     try:
                         body,filename,ctype,report=app.armory_render(x)
@@ -1212,6 +1409,7 @@ def handler_factory():
                         return self._send(400,{"error":str(error)[:300]})
                     db.event("armory","Custom part built: "+filename)
                     return self._send(200,body,ctype,filename)
+                if path.startswith("/api/sdr/"):return self._sdr_post(path,x)
                 if path=="/api/ask/jobs":
                     model=x.get("model")
                     if model is not None and type(model) is not str:raise ValueError("model must be a model name")
@@ -1251,6 +1449,9 @@ def handler_factory():
         def do_PATCH(self):
             path=urllib.parse.urlsplit(self.path).path
             if not self._require():return
+            if path=="/api/sdr/settings":
+                try:return self._send(200,self.server.app.receiver.update_settings(self._json()))
+                except (ValueError,TypeError) as error:return self._send(400,{"error":str(error)[:250]})
             check=re.fullmatch(r"/api/checklist/(\d+)",path)
             if check:
                 try:
@@ -1280,7 +1481,18 @@ def handler_factory():
             if job:
                 view=self.server.app.answers.cancel(job.group(1))
                 return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
-            m=re.fullmatch(r"/api/(supplies|notes|messages|waypoints)/(\d+)",urllib.parse.urlsplit(self.path).path)
+            path=urllib.parse.urlsplit(self.path).path
+            rec=re.fullmatch(r"/api/sdr/recordings/([^/]{1,120})",path)
+            fav=re.fullmatch(r"/api/sdr/favourites/(\d{1,3})",path)
+            try:
+                if rec:
+                    self.server.app.receiver.delete_recording(urllib.parse.unquote(rec.group(1)))
+                    return self._send(200,{"deleted":True})
+                if fav:
+                    return self._send(200,{"favourites":self.server.app.receiver.remove_favourite(int(fav.group(1)))})
+            except sdr.SdrError as error:
+                return self._send(404 if "No such" in str(error) else 409,{"error":str(error)})
+            m=re.fullmatch(r"/api/(supplies|notes|messages|waypoints)/(\d+)",path)
             if not m:return self._send(404,{"error":"Not found"})
             table, ident=m.groups()
             _,count=self.server.app.store.execute("DELETE FROM "+table+" WHERE id=?",(int(ident),))
@@ -1425,6 +1637,7 @@ def serve(app,host="127.0.0.1",port=8765):
                 from radio_bridge import RadioWorker
                 app.worker=RadioWorker(app)
                 app.worker.start()
+            app.places.ensure()      # builds the offline place index in the background when the maps changed
             print(f"BLACKBOX {VERSION} listening at http://{host}:{server.server_address[1]}",flush=True)
             server.serve_forever()
         finally:
@@ -1432,6 +1645,8 @@ def serve(app,host="127.0.0.1",port=8765):
                 node_listener.shutdown()
                 node_listener.server_close()
             server.server_close()
+            app.places.close()
+            app.receiver.close()
             if app.worker:
                 app.worker.stop()
                 app.worker.join()

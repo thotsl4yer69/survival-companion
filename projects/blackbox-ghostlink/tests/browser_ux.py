@@ -1,4 +1,4 @@
-"""Browser test for the v0.5.1 UX fixes, against fake kiwix-serve/Ollama and a test Vault.
+"""Browser test for the v0.5.1+ UX fixes, against fake kiwix-serve/Ollama and a test Vault.
 
 Covers: the Needs-attention deck and quick ask, the two-phase answer from the deck, cited-first sources,
 markdown rendering of notes (reader and previews), building the ARMORY part library from the app (real

@@ -1,6 +1,6 @@
-# BLACKBOX + GHOSTLINK v0.5.1 (unreleased, branch `forge-v0.5`)
+# BLACKBOX + GHOSTLINK v0.5.2 (unreleased, branch `forge-v0.5`)
 
-> **0.5.1** reworks the dashboard: a Needs-attention command deck, instant quoted answers with the model answer following, building the ARMORY part library from the app, and plain empty states. **0.5.0** adds FORGE (verified Vault builds, `forge/README.md`), cited answers from the Vault's offline library, the ARMORY print library and offline vector maps. It also makes the assistant work with thinking models such as the Vault's Qwen3 4B, and the whole suite pass on Windows. See [RELEASE_NOTES.md](RELEASE_NOTES.md). The v0.4.0 notes below still apply.
+> **0.5.2** finishes the Map (every Vault map as one map, offline place search, nearest help, position, MGA grid references), adds the Receiver page for a USB RTL-SDR (listen, record, band scan, aircraft, 433 MHz sensors) and grows ARMORY to 33 parts with previews. **0.5.1** reworks the dashboard: a Needs-attention command deck, instant quoted answers with the model answer following, building the ARMORY part library from the app, and plain empty states. **0.5.0** adds FORGE (verified Vault builds, `forge/README.md`), cited answers from the Vault's offline library, the ARMORY print library and offline vector maps. It also makes the assistant work with thinking models such as the Vault's Qwen3 4B, and the whole suite pass on Windows. See [RELEASE_NOTES.md](RELEASE_NOTES.md). The v0.4.0 notes below still apply.
 
 **Offline-first survival operations gateway and printable field hardware.** A genuinely runnable local software release with optional hardware adapters; not a claim of a tested off-grid network. Built to run without internet access once installed and provisioned. The Python runtime core has **zero mandatory third-party dependencies**. Offline map *generation* requires Pillow and Osmium Tool on the build machine; local AI and encyclopaedia require separately installed native runtimes.
 
@@ -162,9 +162,30 @@ Search accepts plain questions: common words are dropped and documents are ranke
 
 The Ask panel answers in two steps: the best matching sentences are quoted within seconds (`POST /api/ask` with `use_model: false`), then, if a model is chosen, the model's answer is written in the background from the same numbered sources and replaces the quoted one. The background answer is a job: `POST /api/ask/jobs {"question", "model"}` returns `202 {id, state, phase, tokens, elapsed_s}`; `GET /api/ask/jobs/<id>` reports progress (phase `queued`, `searching`, `loading`, `thinking` or `writing`) and, once `state` is `done`, the full answer in `result`; `DELETE /api/ask/jobs/<id>` cancels it and closes the connection to Ollama, which stops generating. At most two answers run at once. `model` must be an installed model that can write answers; leave it out for the default. Finished jobs are kept for 15 minutes.
 
+### Map and place search
+
+The Map page stacks every `maps/*.pmtiles` in the Vault into one map, least detailed first, so the most detailed map shows wherever it has tiles. On first start after the maps change, BLACKBOX reads every named place, street, river, peak and service out of them into `places.sqlite3` next to the database (about 4 minutes for the 524 MB Victoria map; search works on the previous index meanwhile).
+
+- `GET /api/places?q=TEXT[&lat=&lon=]`: up to 12 matches, ranked by name and, with a position, by distance (`distance_km`, `bearing`). Decimal or DMS coordinates return `{"coordinates": {lat, lon}}`.
+- `GET /api/places?near=KIND&lat=&lon=`: the nearest of a kind (`hospital`, `pharmacy`, `police`, `fire`, `ambulance`, `water`, `fuel`, `shelter`, `toilets`, `food`, `hardware`).
+- `GET /api/places/status`: index state (`building` with `percent`, or `ready` with `count`) and the kinds above.
+- `python places.py build VAULT --db places.sqlite3` and `python places.py search "hargreaves st" --near -36.76,144.28` do the same from a shell.
+
+Distances are straight lines, not road distances; there is no routing. Grid references are MGA2020 (UTM zones on GRS80) inside Australia.
+
+### Receiver (USB RTL-SDR, receive only)
+
+`sdr.py` drives an RTL2832U dongle (RTL-SDR Blog V3/V4 and most others) through the rtl-sdr command-line tools: `rtl_fm` to listen, `rtl_power` to sweep a band, `rtl_adsb` for aircraft (decoded here) and, if installed, `rtl_433` for 433 MHz sensors. One activity at a time owns the dongle.
+
+- Windows: `FORGE.cmd fetch <Vault> --only rt-rtlsdr-windows rt-rtl433-windows` puts the tools in the Vault; the launcher verifies and unpacks them (`BLACKBOX_SDR_DIR`, `BLACKBOX_RTL433`). The dongle needs the WinUSB driver once: Zadig (zadig.akeo.ie), Options > List All Devices, "Bulk-In, Interface (Interface 0)", WinUSB, Replace Driver. The page detects each of these steps.
+- Orin/Linux: `deploy/install_jetson.sh` installs `rtl-sdr` and `rtl-433` and blacklists the `dvb_usb_rtl28xxu` TV-tuner driver.
+- API: `GET /api/sdr/status` (dongle, driver, tools, what to do next), `POST /api/sdr/check`, `GET /api/sdr/presets`, `POST /api/sdr/listen {mhz, mode: wfm|nfm|am|usb|lsb, squelch?, gain?, ppm?}`, `GET /api/sdr/audio` (16-bit mono PCM, rate in `X-Sample-Rate`), `POST /api/sdr/stop`, `POST /api/sdr/record {on}`, `GET|DELETE /api/sdr/recordings[/NAME]`, `POST|GET /api/sdr/scan {band | start_mhz, stop_mhz, step_khz}`, `POST|GET /api/sdr/aircraft {lat?, lon?}`, `POST|GET /api/sdr/sensors`, `PATCH /api/sdr/settings {gain, ppm, squelch}`, `POST|DELETE /api/sdr/favourites`.
+
 For raster maps, supply a `.mbtiles` file compatible with the MBTiles SQLite schema, set `BLACKBOX_MBTILES=/absolute/path/to/map.mbtiles`, and restart. `metadata.format` must be `png`, `jpg`, `jpeg`, or `webp`. The waypoint screen provides a simple offline tile viewer centered on your first saved waypoint; no map data is bundled, and the viewer does not compute routes. Vector MBTiles and live navigation are not supported. Export saved waypoints as GPX or GeoJSON.
 
 ## 3D-print files
+
+ARMORY (`armory/parts`, 33 parametric parts) is the print library: each part is a `part.json` (parameters, print notes, licence) and an OpenSCAD file. `python armory/build.py check` renders every part at its default, minimum and maximum sizes; `python armory/build.py previews` refreshes the bundled pictures in `armory/previews` (a test fails when a part changes without one). `POST /api/armory/preview {part, params, variant}` returns a PNG of a custom size with its dimensions and printer fit in `X-Part-Size`.
 
 `hardware/field_node_case.scad` is parametric with two exported watertight STLs: `field_node_base.stl` and `field_node_lid.stl`. The default internal footprint is 98 × 62 mm. Features include cable access, antenna hole, floor tie-down slots and a lid with 0.3 mm per-side fit clearance. It is **not waterproof, RF/EMI/EMP-proof or verified to fit any particular ESP32/LoRa assembly**.
 

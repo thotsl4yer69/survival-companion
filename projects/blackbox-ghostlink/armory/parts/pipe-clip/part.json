@@ -1,12 +1,12 @@
 {
   "id": "pipe-clip",
-  "title": "Pipe and hose clip",
+  "title": "Pipe and cable clip",
   "category": "water",
-  "description": "Snap-in clip that fixes a pipe, hose or cable bundle to a wall or post with one screw.",
+  "description": "Snap-in clip that fixes a pipe, hose or cable bundle to a wall or post with two screws. Filleted where the ring meets the base, a chamfered mouth so the pipe snaps in without cracking it, and countersunk screw holes.",
   "scad": "part.scad",
   "params": {
     "pipe_d": {
-      "label": "Pipe outer diameter",
+      "label": "Pipe or bundle diameter",
       "unit": "mm",
       "default": 20,
       "min": 6,
@@ -24,21 +24,30 @@
       "type": "number"
     },
     "screw_d": {
-      "label": "Screw diameter",
+      "label": "Screw size",
       "unit": "mm",
       "default": 4,
       "min": 2.5,
       "max": 6,
       "step": 0.5,
       "type": "number"
+    },
+    "wall": {
+      "label": "Ring wall",
+      "unit": "mm",
+      "default": 2.6,
+      "min": 1.8,
+      "max": 4,
+      "step": 0.2,
+      "type": "number"
     }
   },
   "print": {
     "material": "PETG",
-    "notes": "Print standing on its side as modelled; the screw hole bridges without supports."
+    "notes": "Print standing on its side as modelled (the profile flat on the bed). 4 walls, 30% infill. The screw holes bridge without supports."
   },
   "licence": "Original BLACKBOX design (owner's rights)",
   "commercial": "yes",
   "author": "BLACKBOX / MAZLABZ",
-  "version": "1.0"
+  "version": "2.0"
 }

@@ -2,7 +2,7 @@
   "id": "antenna-mast-clamp",
   "title": "Antenna mast clamp",
   "category": "comms",
-  "description": "Mounts a LoRa (GHOSTLINK node) antenna with an SMA bulkhead onto a pole using two cable ties. Keeps the antenna vertical and clear of the pole.",
+  "description": "Holds an SMA bulkhead antenna (GHOSTLINK LoRa node, RTL-SDR antenna) clear of a pole. A V-groove saddle grips any pole size, two cable ties go through tunnels under it, and a tapered rib stiffens the arm. Two screw holes also fix it to a wall or post.",
   "scad": "part.scad",
   "params": {
     "pole_d": {
@@ -31,14 +31,23 @@
       "max": 80,
       "step": 5,
       "type": "number"
+    },
+    "thickness": {
+      "label": "Arm thickness",
+      "unit": "mm",
+      "default": 6,
+      "min": 4,
+      "max": 10,
+      "step": 0.5,
+      "type": "number"
     }
   },
   "print": {
     "material": "PETG",
-    "notes": "Print flat. Use UV-resistant cable ties. Weatherproof the SMA joint separately."
+    "notes": "Print flat on the saddle base. 4 walls, 40% infill. Use UV-resistant cable ties; seal the SMA joint with self-amalgamating tape."
   },
   "licence": "Original BLACKBOX design (owner's rights)",
   "commercial": "yes",
   "author": "BLACKBOX / MAZLABZ",
-  "version": "1.0"
+  "version": "2.0"
 }

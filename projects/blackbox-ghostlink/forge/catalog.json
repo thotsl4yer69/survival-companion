@@ -660,6 +660,34 @@
       "size": 17842310,
       "pin_note": "Pinned 2026-11-25 from GitHub over TLS; go-pmtiles publishes no checksum file for v1.31.2"
     },
+    "rt-rtl433-windows": {
+      "kind": "http",
+      "url": "https://github.com/merbanan/rtl_433/releases/download/25.12/rtl_433-win-x64-25.12.zip",
+      "dest": "runtimes/windows-amd64/rtl_433-win-x64-25.12.zip",
+      "title": "rtl_433 25.12 for Windows (decodes 433 MHz weather stations and sensors)",
+      "category": "runtime",
+      "approx_gb": 0.002,
+      "licence": "GPL-2.0-or-later",
+      "commercial": "yes",
+      "version": "25.12",
+      "sha256": "ed42651d2a2a94f6419f7675955bd65449d8247e27822c65c363595b715b7de6",
+      "size": 1806689,
+      "pin_note": "SHA-256 is GitHub's own release-asset digest, read from api.github.com over TLS on 2026-11-30"
+    },
+    "rt-rtlsdr-windows": {
+      "kind": "http",
+      "url": "https://ftp.osmocom.org/binaries/windows/rtl-sdr/rtl-sdr-64bit-20261018.zip",
+      "dest": "runtimes/windows-amd64/rtl-sdr-64bit-20261018.zip",
+      "title": "RTL-SDR tools for Windows: rtl_fm, rtl_power, rtl_adsb, rtl_test (Osmocom weekly build 2026-10-18; drives the RTL-SDR Blog V3 and V4)",
+      "category": "runtime",
+      "approx_gb": 0.0004,
+      "licence": "GPL-2.0-or-later (Osmocom rtl-sdr); LGPL-2.1-or-later (libusb)",
+      "commercial": "yes",
+      "version": "20261018",
+      "sha256": "e83ef0dfca15ef1789d8909526582dd591a212b3a3bcf045ca1253a0e737ed30",
+      "size": 393478,
+      "pin_note": "Pinned 2026-11-30 from ftp.osmocom.org over TLS; Osmocom publishes no checksum file. Weekly builds are pruned eventually: when this one goes, pin a newer rtl-sdr-64bit-YYYYMMDD.zip"
+    },
     "se-3dprinting": {
       "kind": "kiwix",
       "path": "stack_exchange",
@@ -1135,7 +1163,9 @@
         "rt-pmtiles-arm64",
         "map-world-z6",
         "map-australia-z10",
-        "map-victoria-z15"
+        "map-victoria-z15",
+        "rt-rtlsdr-windows",
+        "rt-rtl433-windows"
       ]
     },
     "field": {

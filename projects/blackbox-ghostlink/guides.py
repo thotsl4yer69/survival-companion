@@ -34,6 +34,7 @@ TOPICS: List[dict] = [
      "query": 'bleeding OR wound OR fracture OR burn OR cpr OR "first aid" OR splint OR bandage OR shock OR '
               'snakebite OR choking',
      "collections": ["wikipedia_en_medicine", "mdwiki", "zimgit-medicine"],
+     "exclude": r"financial|EFFAK",
      "articles": ["First aid", "Bleeding", "Cardiopulmonary resuscitation", "Burn", "Bone fracture",
                   "Shock (circulatory)", "Snakebite", "Choking", "Splint", "Tourniquet"],
      "questions": ["How do I stop heavy bleeding?", "How do I do CPR on an adult?", "How do I treat a burn?"]},
@@ -205,8 +206,10 @@ class Guides:
         scored = sorted(hits, key=lambda d: -(hits[d] * (hits[d] / max(1, sizes.get(d, 1))) *
                                              (4.0 if d in titled else 1.0)))
         rows = self._doc_rows(con, scored[:limit * 4])
+        exclude = re.compile(topic["exclude"], re.I) if topic.get("exclude") else None
         return dedupe([rows[d] for d in scored[:limit * 4]
-                       if d in rows and rows[d]["readable"] and listable(rows[d])])[:limit]
+                       if d in rows and rows[d]["readable"] and listable(rows[d])
+                       and not (exclude and exclude.search(rows[d]["title"]))])[:limit]
 
     # ---- API
     def topics(self) -> dict:
@@ -344,5 +347,8 @@ def listable(doc: dict) -> bool:
 
 
 def re_title(title: str) -> str:
-    """'Power Outages | Ready.gov' -> 'Power Outages'."""
-    return re.sub(r"\s*\|\s*Ready\.gov\s*$", "", title or "").strip() or title
+    """'Power Outages | Ready.gov' -> 'Power Outages'; 'BURN' (a redirect's spelling) -> 'Burn'."""
+    t = re.sub(r"\s*\|\s*Ready\.gov\s*$", "", title or "").strip() or title
+    if t.isupper() and len(t) >= 4:
+        t = t[:1] + t[1:].lower()
+    return t

@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import library  # noqa: E402
 
-VERSION = "0.5.0"
+VERSION = "0.5.2"
 SERVICES = ("kiwix", "ollama", "app")
 MAX_CMDLINE = 24000
 _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -138,6 +138,40 @@ class Vault:
         found = sorted((rel, rec) for rel, rec in self.records.items()
                        if rel.startswith(f"runtimes/{folder}/") and rel.rsplit("/", 1)[-1].startswith(prefix))
         return found[-1] if found else None
+
+
+def receiver_env(vault: Vault, key: Optional[str], cache: Path, notes: List[str], check: bool = False) -> Dict[str, str]:
+    """The RTL-SDR tools for the Receiver page: the Vault's Windows build (verified and unpacked like every
+    runtime) and Zadig for the one-time WinUSB driver step. On Linux the tools come from the rtl-sdr package."""
+    env: Dict[str, str] = {}
+    if key != "windows-amd64":
+        return env
+    found = vault.runtime("windows-amd64", "rtl-sdr-")
+    if found:
+        if check:
+            notes.append(f"receiver tools will be unpacked from {found[0]}")
+        else:
+            dest = unpack(vault, found[0], found[1], cache)
+            tool = next((p for p in sorted(dest.rglob("*"), key=lambda p: len(p.parts))
+                         if p.is_file() and p.name.lower() in ("rtl_fm.exe", "rtl_fm")), None)
+            if tool:
+                env["BLACKBOX_SDR_DIR"] = str(tool.parent)
+                notes.append(f"Receiver (RTL-SDR) tools from {found[0]}")
+            else:
+                notes.append(f"{found[0]} holds no rtl_fm: the Receiver page will ask for the tools")
+    else:
+        notes.append("no RTL-SDR tools in the Vault (FORGE.cmd fetch <Vault> --only rt-rtlsdr-windows adds them)")
+    r433 = vault.runtime("windows-amd64", "rtl_433-win")
+    if r433 and not check:
+        dest = unpack(vault, r433[0], r433[1], cache)
+        tool = next((p for p in sorted(dest.rglob("*"), key=lambda p: len(p.parts))
+                     if p.is_file() and p.name.lower() in ("rtl_433.exe", "rtl_433")), None)
+        if tool:
+            env["BLACKBOX_RTL433"] = str(tool)
+    zadig = vault.runtime("windows-amd64", "zadig")
+    if zadig and vault.path(zadig[0]).is_file():
+        env["BLACKBOX_ZADIG"] = str(vault.path(zadig[0]))
+    return env
 
 
 # --------------------------------------------------------------------------- runtime unpacking
@@ -540,6 +574,7 @@ def build_plan(args, vault: Optional[Vault], cache: Path, state: Path) -> Tuple[
                    BLACKBOX_DB=os.environ.get("BLACKBOX_DB") or str(state / "blackbox.sqlite3"))
         if vault:
             env["BLACKBOX_VAULT"] = str(vault.root)
+            env.update(receiver_env(vault, key, cache, notes, check=args.check))
         if args.model:
             env["BLACKBOX_OLLAMA_MODEL"] = args.model
         health = f"http://127.0.0.1:{args.port}/api/health" if args.host in ("0.0.0.0", "127.0.0.1", "localhost") \

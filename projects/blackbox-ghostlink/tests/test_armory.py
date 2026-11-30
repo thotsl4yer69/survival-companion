@@ -114,6 +114,37 @@ class SpecTests(unittest.TestCase):
             self.assertEqual(armory.validate_spec(part, part["_dir"]), [], pid)
             self.assertTrue(part["_scad"].is_file(), pid)
 
+    def test_every_part_and_piece_has_a_current_bundled_preview(self):
+        index = armory.bundled_previews()
+        for pid, part in armory.load_parts().items():
+            entry = index.get(pid)
+            self.assertIsNotNone(entry, f"{pid} has no bundled preview: run python armory/build.py previews {pid}")
+            self.assertEqual(entry["source"], armory.source_digest(part),
+                             f"{pid} changed since its preview was made: run python armory/build.py previews {pid}")
+            self.assertEqual(sorted(entry["pieces"]), sorted(v["id"] for v in armory.variants(part)), pid)
+            for piece in entry["pieces"].values():
+                png = armory.PREVIEWS / piece["png"]
+                self.assertTrue(armory.PREVIEW_NAME.match(piece["png"]), piece["png"])
+                self.assertEqual(png.read_bytes()[:8], b"\x89PNG\r\n\x1a\n", png)
+                self.assertTrue(all(v > 0 for v in piece["bbox_mm"]), piece)
+        self.assertEqual({p.name for p in armory.PREVIEWS.glob("*.png")},
+                         {piece["png"] for e in index.values() for piece in e["pieces"].values()})
+
+    def test_preview_renderer_draws_a_cube_with_outlines(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "c.png"
+            armory.preview_png(cube(), out, size=(120, 90))
+            data = out.read_bytes()
+            self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+            w, h = struct.unpack(">II", data[16:24])
+            self.assertEqual((w, h), (120, 90))
+            raw = zlib.decompress(data[data.index(b"IDAT") + 4:])
+            pixels = [raw[y * (w * 4 + 1) + 1:(y + 1) * (w * 4 + 1)] for y in range(h)]
+            opaque = sum(1 for row in pixels for i in range(3, len(row), 4) if row[i] == 255)
+            dark = sum(1 for row in pixels for i in range(0, len(row), 4) if row[i + 3] == 255 and row[i] < 80)
+            self.assertGreater(opaque, 1500)
+            self.assertGreater(dark, 40)          # outlines drawn
+
     def test_check_params(self):
         part = armory.load_parts()["funnel"]
         self.assertEqual(armory.check_params(part, {"top_d": "120"}), {"top_d": 120.0})
@@ -296,6 +327,28 @@ class PublishTests(unittest.TestCase):
             code, _, body = self.call(base + "/api/armory/render", {"part": "funnel"})
         self.assertEqual(code, 503)
         self.assertIn("OpenSCAD", json.loads(body)["error"])
+
+    def test_bundled_previews_and_live_preview(self):
+        base = self.server()
+        cat = json.loads(self.call(base + "/api/armory")[2])
+        stake = next(p for p in cat["parts"] if p["id"] == "tent-stake")
+        self.assertEqual(stake["outputs"], [])                        # not published to this Vault...
+        self.assertEqual(len(stake["pictures"]), 1)                    # ...but it still has a picture
+        code, headers, data = self.call(base + stake["pictures"][0]["url"])
+        self.assertEqual((code, headers["Content-Type"], data[:4]), (200, "image/png", b"\x89PNG"))
+        box = next(p for p in cat["parts"] if p["id"] == "project-box")
+        self.assertEqual([x["variant"] for x in box["pictures"]], ["base", "lid"])
+        for bad in ("/armory/previews/../app.py", "/armory/previews/nope.png", "/armory/previews/x.svg"):
+            self.assertEqual(self.call(base + bad)[0], 404, bad)
+        code, headers, data = self.call(base + "/api/armory/preview", {"part": "ration-scoop", "params": {"volume_ml": 250},
+                                                                         "variant": ""})
+        self.assertEqual((code, headers["Content-Type"], data[:4]), (200, "image/png", b"\x89PNG"))
+        size = json.loads(headers["X-Part-Size"])
+        self.assertTrue(size["fits"]["ad5m"])
+        self.assertAlmostEqual(size["bbox_mm"][2], 2.4 + 0.6 * (250000 / (0.15 * 3.14159265)) ** (1 / 3), delta=0.3)
+        for bad in ({"part": "ration-scoop", "params": {"volume_ml": 9000}}, {"part": "nope"},
+                    {"part": "project-box", "variant": "roof"}):
+            self.assertEqual(self.call(base + "/api/armory/preview", bad)[0], 400, bad)
 
     @needs_orca
     def test_custom_gcode(self):
