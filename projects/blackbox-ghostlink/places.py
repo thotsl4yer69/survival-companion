@@ -830,7 +830,17 @@ class Places:
                     break
         finally:
             con.close()
-        found = sorted(found, key=lambda r: haversine_km(lat, lon, r["lat"], r["lon"]))[:max(1, min(limit, MAX_RESULTS))]
+        def weighted(r):
+            # In an emergency the hospital matters more than the nearer specialist rooms: hospitals and anything
+            # named an emergency department count as a third of their distance, doctors' rooms a little more.
+            km = haversine_km(lat, lon, r["lat"], r["lon"])
+            if what == "hospital":
+                if r["kind"] == "hospital" or re.search(r"\bemergency\b", r["name"], re.I):
+                    return km * 0.35
+                if r["kind"] == "doctors":
+                    return km * 1.2
+            return km
+        found = sorted(found, key=weighted)[:max(1, min(limit, MAX_RESULTS))]
         return {"what": what, "label": ESSENTIAL_LABELS[what], "results": [self._row(r, lat, lon) for r in found]}
 
 

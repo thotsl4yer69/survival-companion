@@ -102,7 +102,10 @@ class PlacesIndexTests(unittest.TestCase):
     def test_nearest_hospital_is_sorted_by_distance(self):
         r = self.places.nearest("hospital", -36.7590, 144.2700)
         self.assertGreaterEqual(len(r["results"]), 2)
-        d = [x["distance_km"] for x in r["results"]]
+        self.assertIn(r["results"][0]["kind"], ("hospital",))            # hospitals first in an emergency
+        d = [x["distance_km"] for x in r["results"] if x["kind"] == "hospital"]
+        self.assertEqual(d, sorted(d))
+        d = [x["distance_km"] for x in self.places.nearest("fuel", -36.7590, 144.2700)["results"]]
         self.assertEqual(d, sorted(d))
         self.assertTrue(all(x["kind"] in places.ESSENTIALS["hospital"] for x in r["results"]))
         with self.assertRaises(ValueError):
