@@ -453,4 +453,16 @@ footer{padding:18px clamp(18px,4vw,48px);border-top:1px solid var(--rule);font-s
   .bottomnav button.active{color:var(--signal)}
   #notice{left:12px;right:12px;bottom:76px;max-width:none}
 }
+.faquick{margin:12px 0 4px}.faquick .caption{display:flex;gap:10px;align-items:center;font-weight:600}
+.fachips{display:flex;flex-wrap:wrap;gap:6px;margin-top:6px}.fachips .btn.urgent{border-color:#ff8a65}
+.callnow{display:inline-block;background:#c62828;color:#fff!important;font-weight:700;border-radius:6px;padding:3px 10px;text-decoration:none}
+.faset{margin-bottom:16px}.faintro{margin:0 0 8px;font-weight:600}
+.facard{border:2px solid #4caf50;border-radius:8px;padding:14px 16px;margin-bottom:12px;background:rgba(76,175,80,.08)}
+.facard.urgent{border-color:#ff7043;background:rgba(255,112,67,.08)}
+.facard header{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.facard header h4{margin:0;flex:1;font-size:1.15em}
+.facard ol,.facard ul{margin:6px 0 10px 1.3em;padding:0}.facard li{margin:4px 0;line-height:1.45}
+.facard .fadont{border-left:4px solid #e53935;padding-left:10px}.facard .fabasis{display:block;opacity:.75;margin-top:6px}
+.sources li.contradicts{opacity:.7}.clash{color:#ff8a80;font-weight:600;margin:4px 0}
+@media print{body.print-card *{visibility:hidden}body.print-card .facard.printing,body.print-card .facard.printing *{visibility:visible;color:#000!important}
+body.print-card .facard.printing{position:absolute;left:0;top:0;width:100%;border-color:#000;background:#fff}body.print-card .facard.printing button{display:none}}
 @media print{.sidebar,.bottomnav,.topbar .top-actions{display:none}.shell{display:block}body{background:#fff;color:#000}}

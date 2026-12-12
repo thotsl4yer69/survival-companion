@@ -35,6 +35,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 import library  # noqa: E402  (FIELD-KNOWLEDGE: Vault retrieval, cited answers, signed source links)
 import guides  # noqa: E402  (GUIDES: the library by topic, every document A to Z)
+import protocols  # noqa: E402  (FIRST AID: fixed Australian first aid cards, shown before any search or model text)
 import places  # noqa: E402  (MAP: offline place search built from the Vault's own maps)
 import sdr  # noqa: E402  (RECEIVER: a USB RTL-SDR dongle, receive only)
 from armory import build as armory  # noqa: E402  (ARMORY: parametric survival prints)
@@ -1236,6 +1237,7 @@ def handler_factory():
                 if path=="/api/armory":return self._send(200,app.armory_catalog())
                 if path=="/api/armory/build":return self._send(200,app.armory_build_state())
                 if path=="/api/guides":return self._send(200,app.guides.topics())
+                if path=="/api/protocols":return self._send(200,protocols.catalogue())
                 topic=re.fullmatch(r"/api/guides/([a-z-]{2,30})",path)
                 if topic:
                     try:

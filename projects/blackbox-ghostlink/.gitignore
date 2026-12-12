@@ -21,3 +21,5 @@ asset-manifest.json
 # would hide them), and the vendored map glyphs are small font files, not OSM extracts.
 !armory/parts/
 !vendor/fonts/**/*.pbf
+# Site-specific FORGE additions (forge.py loads it if present); never part of a release.
+forge/catalog.local.json

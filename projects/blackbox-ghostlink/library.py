@@ -41,6 +41,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Iterator
 
+import protocols
+
 DOC_INDEX_SCHEMA = 1
 DOC_INDEX_REL = "knowledge/index/documents.sqlite3"
 DEFAULT_KIWIX_URL = "http://127.0.0.1:8790"
@@ -1653,12 +1655,18 @@ def text_kind(text: str) -> Tuple[float, float]:
     return starts / len(sentences), narrative
 
 
-def source_prior(p: "Passage") -> float:
+def source_prior(p: "Passage", medical: bool = False) -> float:
     """How much to trust a passage's kind of source when ranking. Reference manuals, health and emergency
     agencies and encyclopedias rank as they are; forum threads, general-interest pages and storytelling are
-    nudged down so a field question is answered from instructions first."""
+    nudged down so a field question is answered from instructions first. For a first aid question, US military
+    manuals and developing-world village medicine rank well down: their first aid is foreign doctrine here
+    (snake identification before treatment, folk wound remedies, °F)."""
     book = str(p.ref.get("book", "")).lower()
     prior = 1.0
+    if p.kind == "protocol":
+        return 1.0
+    if medical and protocols.foreign_doctrine(p.title, p.source, book, p.ref.get("path", "")):
+        prior *= 0.55
     if "stackexchange" in book or p.source.endswith("Q&A"):
         prior *= 0.82
     elif book.startswith("wikipedia_en_top") or book.startswith("theworldfactbook"):
@@ -1691,6 +1699,8 @@ def extractive_answer(question: str, passages: List[Passage], limit: int = 3) ->
     qt = set(terms(" ".join(content_words(question)))) or set(terms(question))
     out, said = [], set()
     for i, p in enumerate(passages[:limit], 1):
+        if p.kind == "protocol":       # a first aid card is shown whole above the answer, never as one quoted line
+            continue
         candidates = [s for s in split_sentences(p.text.replace("\n", " ")) if quotable(s)] or \
             [s for s in split_sentences(p.text.replace("\n", " "))
              if 25 <= len(s) <= 600 and not s.endswith("?") and not CHATTER.search(s)]
@@ -1872,6 +1882,7 @@ class Library:
         started = time.monotonic()
         words = content_words(question)
         qterms = set(terms(" ".join(words)))
+        medical = bool(protocols.match(question))
         diag: dict = {"local": 0, "documents": 0, "articles": 0, "kiwix_hits": 0, "errors": [], "embedding": None}
         if not words:
             return [], dict(diag, ms=0)
@@ -1926,7 +1937,7 @@ class Library:
         for p in candidates:
             if p.score <= 0:
                 continue
-            p.score *= source_prior(p)
+            p.score *= source_prior(p, medical)
             key = passage_key(p.text)
             if key not in unique or p.score > unique[key].score:
                 unique[key] = p
@@ -1947,7 +1958,7 @@ class Library:
                 for p, vec in zip(pool, vectors[1:]):
                     # semantic match decides; keywords and the source prior keep it honest
                     p.score = (0.45 * (p.score / top_score) + 0.55 * max(0.0, cosine(vectors[0], vec))) * \
-                        max(0.6, min(1.25, source_prior(p)))
+                        max(0.45, min(1.25, source_prior(p, medical)))
                 pool.sort(key=lambda p: -p.score)
                 diag["embedding"] = embed
             except ServiceError as err:
@@ -2043,6 +2054,11 @@ class Library:
                           else self.retrieve_cached(question, k))
         if cancel is not None and cancel.cancelled:
             raise Cancelled("cancelled")
+        # Australian first aid cards come first, as source 1 (and 2), ahead of anything the library found: the
+        # quoted answer starts from them, the model reads them first and must not contradict them.
+        cards = protocols.match(question)
+        if cards:
+            passages = [card_passage(c) for c in cards] + list(passages)
         sources = []
         for i, p in enumerate(passages, 1):
             url = None
@@ -2051,9 +2067,17 @@ class Library:
                     url = link(p.ref)
                 except (ServiceError, ValueError):
                     url = None
-            sources.append({"n": i, "kind": p.kind, "title": p.title, "source": p.source, "heading": p.heading,
-                            "page": p.page, "text": p.text, "ref": p.ref, "url": url, "score": round(p.score, 3)})
+            entry = {"n": i, "kind": p.kind, "title": p.title, "source": p.source, "heading": p.heading,
+                     "page": p.page, "text": protocols.metric(p.text), "ref": p.ref, "url": url,
+                     "score": round(p.score, 3)}
+            if cards and p.kind != "protocol":
+                clash = next((c for c in (protocols.contradiction(x, cards) for x in split_sentences(p.text))
+                              if c), None)
+                if clash:
+                    entry["contradicts"] = {"id": clash["id"], "title": clash["title"]}
+            sources.append(entry)
         result = {"question": question, "sources": sources, "retrieval": diag, "notes": [], "model": None,
+                  "protocols": [protocols.public(c) for c in cards],
                   "warning": "Check every point against the cited source before acting on it. "
                              "This is not medical advice or an emergency service."}
         if not passages:
@@ -2084,7 +2108,12 @@ class Library:
                 timeout = self.answer_timeout or env_int(
                     "BLACKBOX_OLLAMA_TIMEOUT", env_int("BLACKBOX_ANSWER_TIMEOUT", 600, 10, 7200), 10, 7200)
                 qterms = set(terms(" ".join(content_words(question))))
-                context = "\n\n".join(f"[{i}] {p.label()}\n{focus(p.text, qterms)}" for i, p in enumerate(passages, 1))
+                context = "\n\n".join(f"[{i}] {p.label()}\n{p.text if p.kind == 'protocol' else focus(p.text, qterms)}"
+                                        for i, p in enumerate(passages, 1))
+                if cards:
+                    context += ("\n\nSources " + ", ".join(f"[{i}]" for i in range(1, len(cards) + 1)) +
+                                " are Australian first aid cards. Give their steps first and never contradict them; "
+                                "leave out any other source's advice that differs from them.")
                 if progress is not None:
                     progress({"phase": "loading", "model": chat})
                 try:
@@ -2125,7 +2154,17 @@ class Library:
                         result["safety_warning"] = ("The generated answer was withheld because its claims could not be "
                                                     "verified against the cited passages. Read the source passages "
                                                     "in full before acting.")
+                    elif cards and any(protocols.contradiction(x["text"], cards) for x in sentences):
+                        clash = next(protocols.contradiction(x["text"], cards) for x in sentences
+                                     if protocols.contradiction(x["text"], cards))
+                        result["notes"].append(f"The answer from {chat} is not shown: it contradicts the Australian "
+                                               f"first aid card ({clash['title']}). Follow the card.")
+                        result["safety_warning"] = ("The generated answer was withheld because it gave advice that "
+                                                    "contradicts Australian first aid guidance. Follow the first aid "
+                                                    "card above.")
                     else:
+                        for x in sentences:
+                            x["text"] = protocols.metric(x["text"])
                         result.update(mode="model", model=chat, sentences=sentences, checks=checks,
                                       fully_cited=verdict == "cited",
                                       answer=" ".join(s["text"] + "".join(f" [{r}]" for r in s["refs"])
@@ -2139,7 +2178,17 @@ class Library:
                         return result
         if cancel is not None and cancel.cancelled:
             raise Cancelled("cancelled")
-        sentences = extractive_answer(question, passages)
+        sentences = extractive_answer(question, passages, limit=3 + len(cards))
+        if cards:
+            kept = [x for x in sentences if not protocols.contradiction(x["text"], cards)]
+            if len(kept) < len(sentences):
+                gone = len(sentences) - len(kept)
+                result["notes"].append(f"{gone} quoted line{'s' if gone > 1 else ''} left out: "
+                                       f"{'they contradict' if gone > 1 else 'it contradicts'} Australian first aid "
+                                       "guidance on the card above.")
+            sentences = kept
+        for x in sentences:
+            x["text"] = protocols.metric(x["text"])
         result.update(mode="extractive", sentences=sentences,
                       answer=" ".join(f"{s['text']} [{s['refs'][0]}]" for s in sentences),
                       checks={"cited": len(sentences), "uncited": 0, "invalid_refs": 0, "weak": 0,
@@ -2147,6 +2196,13 @@ class Library:
         if not use_model:
             result["notes"].append("Extractive answer: the best matching sentences, quoted from the sources.")
         return result
+
+
+def card_passage(card: dict) -> Passage:
+    p = Passage("protocol", card["title"], "BLACKBOX first aid card (Australia, ANZCOR-based)",
+                protocols.card_text(card), {"kind": "protocol", "id": card["id"]})
+    p.score = 1.0
+    return p
 
 
 class AskJobs:

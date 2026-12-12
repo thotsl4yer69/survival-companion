@@ -199,7 +199,41 @@ function sourceItem(s,verbatim=false){
   const open=s.url?`<a class="btn slim" href="${clean(s.url)}" target="_blank" rel="noopener noreferrer">Open source</a>`:(s.ref&&s.ref.kind==='local'?`<button class="btn slim" type="button" data-doc="${clean(s.ref.slug)}">Read note</button>`:'');
   const text=String(s.text||''),cut=text.length>900;
   const passage=verbatim?`<pre class="verbatim-source">${clean(text)}</pre>`:`<div class="md">${md(cut?text.slice(0,900).replace(/\s+\S*$/,'')+' …':text)}</div>`;
-  return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small>${passage}<div class="actions">${open}</div></li>`;
+  const clash=s.contradicts?`<div class="clash" role="note">Contains advice that contradicts Australian first aid (${clean(s.contradicts.title)}). Follow the card above.</div>`:'';
+  return `<li id="src-${Number(s.n)}" data-kind="${clean(s.kind)}"${s.contradicts?' class="contradicts"':''}><span class="num">${Number(s.n)}</span><strong>${clean(s.title)}</strong><small>${clean(where)}</small>${clash}${passage}<div class="actions">${open}</div></li>`;
+}
+// ---- First aid cards: fixed Australian steps shown above any search or model text, kept on this device
+const fa={cards:stored('blackbox_fa_cards',null)};
+function faCardHtml(c,{full=true}={}){
+  const list=(xs,tag)=>xs&&xs.length?`<${tag}>${xs.map(x=>`<li>${clean(x)}</li>`).join('')}</${tag}>`:'';
+  return `<article class="facard${c.urgent?' urgent':''}" data-fa-id="${clean(c.id)}"><header><h4>${clean(c.title)}</h4>${c.urgent?'<a class="callnow" href="tel:000">Call 000</a>':''}<button class="btn slim" type="button" data-fa-print="${clean(c.id)}">Print</button></header>
+    ${c.recognise&&c.recognise.length?`<div class="farec"><b>Recognise</b>${list(c.recognise,'ul')}</div>`:''}
+    <b>Do this</b>${list(c.steps,'ol')}
+    ${c.dont&&c.dont.length?`<div class="fadont"><b>Do not</b>${list(c.dont,'ul')}</div>`:''}
+    ${full?`<small class="fabasis">${clean(c.basis)}${c.verify&&c.verify.length?' · Unchecked: '+clean(c.verify.join(' ')):''}</small>`:''}</article>`;
+}
+function faCardsHtml(cards){
+  if(!cards||!cards.length)return '';
+  return `<div class="faset"><p class="faintro">Australian first aid card${cards.length>1?'s':''}. Follow ${cards.length>1?'these':'this'} first; the library passages below are background only.</p>${cards.map(c=>faCardHtml(c)).join('')}</div>`;
+}
+function renderFaChips(){
+  const box=$('#fa-cards');if(!box||!fa.cards)return;
+  box.innerHTML=fa.cards.cards.map(c=>`<button class="btn slim${c.urgent?' urgent':''}" type="button" data-fa="${clean(c.id)}">${clean(c.title)}</button>`).join('');
+}
+async function loadFaCards(){
+  renderFaChips();
+  try{fa.cards=await api('protocols');store('blackbox_fa_cards',fa.cards);renderFaChips();}catch{}
+}
+function showFaCard(id){
+  const c=fa.cards&&fa.cards.cards.find(x=>x.id===id);if(!c)return;
+  $('#knowledge-results').innerHTML=faCardsHtml([c])+`<p class="muted micro">${clean(fa.cards.notice)}</p>`;
+  $('#knowledge-results').scrollIntoView({behavior:'smooth',block:'start'});
+}
+function printFaCard(id){
+  const el=document.querySelector(`.facard[data-fa-id="${CSS.escape(id)}"]`);if(!el)return;
+  el.classList.add('printing');document.body.classList.add('print-card');
+  const done=()=>{el.classList.remove('printing');document.body.classList.remove('print-card');window.removeEventListener('afterprint',done);};
+  window.addEventListener('afterprint',done);window.print();setTimeout(done,60000);
 }
 function showAnswer(data,opts={}){
   const heads={model:`Answer written by <span class="model">${clean(data.model||'the local model')}</span>${data.fully_cited?', every sentence cited':'; check the marked lines against their sources'}`,
@@ -219,7 +253,7 @@ function showAnswer(data,opts={}){
   const all=data.sources||[],top=all.filter(s=>cited.has(Number(s.n)));
   const primary=top.length?top:all,extra=top.length?all.filter(s=>!cited.has(Number(s.n))):[];
   const safety=data.safety_warning?`<div class="safety-warning" role="alert"><strong>Safety warning</strong><p>${clean(data.safety_warning)}</p><p>Read the complete source passages below before acting.</p></div>`:'';
-  let html=safety+`<div class="answer"><h4>${heads[data.mode]||'Answer'}</h4>${body}${notes}<div class="meta">${clean(meta.join(', '))}</div></div>`;
+  let html=faCardsHtml(data.protocols)+safety+`<div class="answer"><h4>${heads[data.mode]||'Answer'}</h4>${body}${notes}<div class="meta">${clean(meta.join(', '))}</div></div>`;
   if(opts.progress)html+='<div id="ask-progress" class="askprogress" role="status" aria-live="polite"></div>';
   if(primary.length)html+=`<ol class="sources">${(data.safety_warning?all:primary).map(s=>sourceItem(s,!!data.safety_warning)).join('')}</ol>`;
   if(extra.length&&!data.safety_warning)html+=`<details class="moresrc"><summary>${extra.length} more passage${extra.length===1?'':'s'} searched, not cited</summary><ol class="sources">${extra.map(s=>sourceItem(s)).join('')}</ol></details>`;
@@ -858,7 +892,7 @@ $$('[data-tab]').forEach(btn=>btn.addEventListener('click',()=>{
   if(tab==='system' || tab==='sensors')refresh();
   if(tab==='navigation'){renderOfflineTiles();refreshMaps().then(mapAircraft);}else{clearTimeout(mapUI.poll);clearTimeout(rx.mapAirTimer);}
   if(tab==='receiver')rxOpen();
-  if(tab==='knowledge')refreshLibrary();
+  if(tab==='knowledge'){refreshLibrary();loadFaCards();}
   if(tab==='armory')refreshArmory();
   if(tab==='guides')loadGuides();
 }));
@@ -878,6 +912,10 @@ document.addEventListener('click',async e=>{
   const topicBtn=e.target.closest('[data-topic]');
   if(topicBtn){openTopic(topicBtn.dataset.topic);return;}
   if(e.target.closest('[data-close-topic]')){guides.open=null;$('#guide-topic').hidden=true;renderTopics();return;}
+  const faBtn=e.target.closest('[data-fa]');
+  if(faBtn){showFaCard(faBtn.dataset.fa);return;}
+  const faPrint=e.target.closest('[data-fa-print]');
+  if(faPrint){printFaCard(faPrint.dataset.faPrint);return;}
   const starter=e.target.closest('[data-ask]');
   if(starter){goTab('knowledge');$('#knowledge-form input[name="question"]').value=starter.dataset.ask;runAsk(starter.dataset.ask);return;}
   const rxChan=e.target.closest('[data-rx-hz]');
