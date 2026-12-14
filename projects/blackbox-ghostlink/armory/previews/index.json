@@ -196,13 +196,13 @@
     "bbox_mm": [
      25.0,
      16.28,
-     44.61
+     45.0
     ],
     "png": "finger-splint.png",
-    "volume_cm3": 3.4
+    "volume_cm3": 3.5
    }
   },
-  "source": "28916bd0cc49704b2b417930d8a81346a7e4ba183e7e7a175a8a35225567cfce"
+  "source": "0c989c31e7947988ad1f96be34c127e5192d131cda63cb5326d14ab8d128994c"
  },
  "fishing-float": {
   "pieces": {
@@ -501,10 +501,10 @@
      100.0
     ],
     "png": "tent-pole-splint.png",
-    "volume_cm3": 6.8
+    "volume_cm3": 6.9
    }
   },
-  "source": "e8e4a2af0c4937e374cb07d5f2a9ace76c033b3fc6adbe9582233470126a55ce"
+  "source": "823f72ff101837a652bebfa2cf762d5de9adb1ca4b67f0a49c3a4f787d3c29f6"
  },
  "tent-stake": {
   "pieces": {
