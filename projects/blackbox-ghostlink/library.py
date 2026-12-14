@@ -1294,6 +1294,28 @@ class OpenAIClient(OllamaClient):
         return body       # num_ctx is the server's own setting: a request cannot change it
 
     @staticmethod
+    def _extras(body: dict, think=None, fmt=None) -> dict:
+        """Ollama's think=False and format=<JSON schema> in llama-server's terms. Without enable_thinking=False a
+        reasoning model (Gemma 4) can spend the whole token budget thinking before the JSON starts."""
+        if think is False:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        if isinstance(fmt, dict):
+            body["response_format"] = {"type": "json_schema", "json_schema": {"name": "result", "schema": fmt}}
+        elif fmt == "json":
+            body["response_format"] = {"type": "json_object"}
+        return body
+
+    def _chat_stream(self, body: dict, timeout: float, progress: Optional[Callable[[dict], None]],
+                     cancel: Optional[CancelToken]) -> Tuple[int, dict]:
+        """An Ollama-shaped /api/chat body (as verify_entailment sends it), answered in Ollama's reply shape."""
+        request = self._extras(self._body(str(body.get("model", "")), body.get("messages", []), body.get("options"),
+                                          True), body.get("think"), body.get("format"))
+        content, thinking, stats = self._stream(request, timeout, progress, cancel)
+        data = dict(stats)
+        data["message"] = {"role": "assistant", "content": content, "thinking": thinking}
+        return 200, data
+
+    @staticmethod
     def _stats(timings: dict, usage: dict, finish: str) -> dict:
         stats: dict = {}
         if isinstance(timings.get("prompt_n"), int):
@@ -1318,7 +1340,8 @@ class OpenAIClient(OllamaClient):
              cancel: Optional[CancelToken] = None) -> Tuple[str, dict]:
         timeout = timeout or self.timeout
         if progress is None and cancel is None:
-            status, data = self._post("/v1/chat/completions", self._body(model, messages, options, False), timeout)
+            status, data = self._post("/v1/chat/completions",
+                                      self._extras(self._body(model, messages, options, False), think), timeout)
             if status != 200:
                 err = data.get("error")
                 err = err.get("message", "") if isinstance(err, dict) else err
@@ -1331,8 +1354,8 @@ class OpenAIClient(OllamaClient):
                                 data.get("usage") if isinstance(data.get("usage"), dict) else {},
                                 str(choice.get("finish_reason") or ""))
         else:
-            content, thinking, stats = self._stream(self._body(model, messages, options, True), timeout,
-                                                    progress, cancel)
+            content, thinking, stats = self._stream(self._extras(self._body(model, messages, options, True), think),
+                                                    timeout, progress, cancel)
         stats["thinking_chars"] = len(thinking)
         return THINK_OPEN.sub("", THINK.sub("", content)).strip(), stats
 

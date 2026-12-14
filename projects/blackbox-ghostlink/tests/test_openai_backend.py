@@ -126,6 +126,22 @@ class OpenAIBackend(unittest.TestCase):
         self.assertEqual(seen[-1]["phase"], "writing")
         self.assertTrue(FakeLlamaServer.requests[0][1]["stream"])
 
+    def test_entailment_verifier_request_is_translated(self):
+        # verify_entailment sends an Ollama-shaped body to _chat_stream: it must reach /v1/chat/completions with
+        # thinking off and the JSON schema as response_format, and come back in Ollama's reply shape
+        status, data = self.client._chat_stream(
+            {"model": "x:loaded", "stream": True, "think": False, "format": {"type": "object"},
+             "options": {"temperature": 0, "num_predict": 256}, "messages": [{"role": "user", "content": "[]"}]},
+            30, None, None)
+        self.assertEqual(status, 200)
+        self.assertEqual(data["message"]["content"], "Boil it for one minute. [1]")
+        path, body = FakeLlamaServer.requests[0]
+        self.assertEqual(path, "/v1/chat/completions")
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(body["response_format"]["json_schema"]["schema"], {"type": "object"})
+        self.assertEqual(body["max_tokens"], 256)
+        self.assertNotIn("format", body)
+
     def test_no_embedding_model_means_keyword_ranking(self):
         with self.assertRaises(library.ServiceError):
             self.client.embed("x", ["a"])
