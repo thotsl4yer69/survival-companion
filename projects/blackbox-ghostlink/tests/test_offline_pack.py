@@ -8,6 +8,7 @@ import sqlite3
 import tarfile
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -92,10 +93,11 @@ class TestAssets(unittest.TestCase):
         r=prepare.fetch_one('mini',self.catalog['sources']['mini'],self.data,opener=None)
         self.assertEqual(r['size'],84)
     def test_safe_paths(self):
-        for name in ('../test','/tmp/abc','.','folder\\name','a/../../z'):
+        for name in ('../test','/tmp/abc','.','folder\\name','a/../../z','C:/x','a//b','a/','c:file'):
             with self.subTest(name=name),self.assertRaises(ValueError):
                 prepare.safe_relpath(name)
-        self.assertEqual(str(prepare.safe_relpath('data/file.gguf')),'data/file.gguf')
+        self.assertEqual(prepare.safe_relpath('data/file.gguf').as_posix(),'data/file.gguf')
+        self.assertEqual(prepare.safe_relpath('data/file.gguf'),Path('data','file.gguf'))
     def test_source_url_must_be_https(self):
         catalog=dict(self.catalog);catalog['sources']={'mini':dict(self.catalog['sources']['mini'],url='http://example.org/a')}
         self.catalog_path.write_text(json.dumps(catalog))
@@ -129,6 +131,7 @@ class TestAssets(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'symlink'):
             prepare.fetch_one('mini',self.catalog['sources']['mini'],self.data,opener=FixtureOpener(b'GGUF'+b'A'*20))
 
+@unittest.skipIf(mapbuild.Image is None, 'Pillow not installed (pip install Pillow)')
 class TestRaster(unittest.TestCase):
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory();self.addCleanup(self.temp.cleanup)
@@ -139,7 +142,7 @@ class TestRaster(unittest.TestCase):
         result=mapbuild.build_mbtiles(self.geo,out,(144.18,-36.82,144.31,-36.68),(10,11,12))
         self.assertEqual(result['tiles'],9)
         self.assertEqual(result['zooms'],{10:1,11:2,12:6})
-        with sqlite3.connect(out) as db:
+        with closing(sqlite3.connect(out)) as db:      # closed: Windows cannot delete an open file
             self.assertEqual(db.execute("SELECT value FROM metadata WHERE name='format'").fetchone()[0],'png')
             self.assertIn('OpenStreetMap contributors',db.execute("SELECT value FROM metadata WHERE name='attribution'").fetchone()[0])
             png=db.execute('SELECT tile_data FROM tiles LIMIT 1').fetchone()[0]

@@ -1,0 +1,53 @@
+{
+  "id": "funnel",
+  "title": "Water funnel",
+  "category": "water",
+  "description": "Wide funnel with a spout for filling jerry cans, bottles and filters. A hood notch in the rim lets air escape.",
+  "scad": "part.scad",
+  "params": {
+    "top_d": {
+      "label": "Mouth diameter",
+      "unit": "mm",
+      "default": 110,
+      "min": 50,
+      "max": 200,
+      "step": 5,
+      "type": "number"
+    },
+    "spout_d": {
+      "label": "Spout outer diameter",
+      "unit": "mm",
+      "default": 18,
+      "min": 8,
+      "max": 40,
+      "step": 1,
+      "type": "number"
+    },
+    "spout_len": {
+      "label": "Spout length",
+      "unit": "mm",
+      "default": 35,
+      "min": 10,
+      "max": 80,
+      "step": 5,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Wall thickness",
+      "unit": "mm",
+      "default": 1.8,
+      "min": 1.2,
+      "max": 3,
+      "step": 0.1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print mouth-down. The cone keeps a 45 degree slope, so no supports are needed."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

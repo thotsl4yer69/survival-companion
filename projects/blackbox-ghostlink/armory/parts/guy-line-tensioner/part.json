@@ -1,0 +1,35 @@
+{
+  "id": "guy-line-tensioner",
+  "title": "Guy line tensioner",
+  "category": "shelter",
+  "description": "Three-hole cord adjuster for tarp, tent and antenna guy lines. Friction holds the tension; slide it to adjust. Every hole is chamfered on both faces so the cord does not fray.",
+  "scad": "part.scad",
+  "params": {
+    "cord_d": {
+      "label": "Cord diameter",
+      "unit": "mm",
+      "default": 3,
+      "min": 1.5,
+      "max": 6,
+      "step": 0.5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 5,
+      "min": 3,
+      "max": 8,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 100% infill (it is small). Thread: up through hole 1, down through hole 2, back up through hole 3."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "2.0"
+}

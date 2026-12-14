@@ -1,0 +1,44 @@
+{
+  "id": "end-insulator",
+  "title": "End insulator",
+  "category": "comms",
+  "description": "Dog-bone insulator for the ends of a wire antenna or a ridge line: holes chamfered both sides so the cord does not chafe.",
+  "scad": "part.scad",
+  "params": {
+    "cord_d": {
+      "label": "Cord diameter",
+      "unit": "mm",
+      "default": 4,
+      "min": 2,
+      "max": 8,
+      "step": 0.5,
+      "type": "number"
+    },
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 60,
+      "min": 40,
+      "max": 100,
+      "step": 5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 8,
+      "min": 6,
+      "max": 12,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 100% infill for full strength. PETG is a good insulator when dry; keep it out of standing water."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

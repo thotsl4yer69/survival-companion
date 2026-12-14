@@ -1,0 +1,153 @@
+name: BLACKBOX Forge + Field (Windows + Linux)
+on:
+  push:
+    branches: [main, 'forge-*']
+    paths:
+      - 'projects/blackbox-ghostlink/**'
+      - '.gitattributes'
+      - '.github/workflows/blackbox-forge-ci.yml'
+  pull_request:
+    paths:
+      - 'projects/blackbox-ghostlink/**'
+      - '.gitattributes'
+  workflow_dispatch:
+    inputs:
+      live_fetch:
+        description: 'Also fetch real content (~70 MB) from Kiwix and Ollama on Windows'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  full-suite:
+    # The whole suite on both OSes: v0.4.0 only ever ran it on Linux, which let 17 Windows failures through.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: projects/blackbox-ghostlink
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Pillow (v0.4.0 raster map tests; same pin as blackbox-ghostlink-ci.yml)
+        run: python -m pip install 'Pillow>=11,<13'
+      - name: Source integrity (SHA256SUMS; also proves the checkout kept LF on Windows)
+        run: python tools/verify_integrity.py
+      - name: Build and verify the complete release archive
+        shell: bash
+        run: |
+          python tools/package_release.py "$RUNNER_TEMP/blackbox.zip"
+          python -m zipfile -e "$RUNNER_TEMP/blackbox.zip" "$RUNNER_TEMP/blackbox-release"
+          cd "$RUNNER_TEMP/blackbox-release/blackbox_ghostlink"
+          python tools/verify_integrity.py
+      - name: Cold staged Linux installation and HTTP smoke test
+        if: runner.os == 'Linux'
+        run: python -m unittest tests.test_deployment_integrity.ColdInstallTests -v
+      - name: Released files changed since the v0.4.0 ZIP (report)
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, zipfile
+          from pathlib import Path
+          z = zipfile.ZipFile('../../releases/BLACKBOX_GHOSTLINK_v0.4.0.zip')
+          lines = z.read('blackbox_ghostlink/SHA256SUMS').decode().splitlines()
+          changed = [rel for sha, rel in (l.split('  ', 1) for l in lines)
+                     if hashlib.sha256(Path(rel).read_bytes()).hexdigest() != sha]
+          print(f'{len(changed)} of {len(lines)} v0.4.0 files changed (all covered by SHA256SUMS above):')
+          for rel in changed:
+              print('  ', rel)
+          PY
+      - name: OpenSCAD for the ARMORY tests (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -q && sudo apt-get install -y -q openscad
+      - name: Optional packages for the document index and browser tests
+        run: python -m pip install pypdf libzim playwright && python -m playwright install --with-deps chromium
+      - name: Whole BLACKBOX suite (app, library, ARMORY, maps, offline pack, Forge)
+        run: python -m unittest discover -s tests -v
+      - name: Browser tests (dashboard smoke, Ask panel K9, ARMORY, offline vector map M4)
+        if: runner.os == 'Linux'     # headless Chromium with software WebGL; not yet run on Windows runners
+        run: |
+          python tests/browser_smoke.py
+          python tests/browser_ask.py
+          python tests/browser_ux.py
+          python tests/browser_armory.py
+          python tests/browser_map.py
+  forge-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ['3.9', '3.12']
+        exclude:
+          - os: ubuntu-latest   # Ubuntu 26.04 images have no Python 3.9 build
+            python: '3.9'
+        include:
+          - os: ubuntu-24.04
+            python: '3.9'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: projects/blackbox-ghostlink
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Document index packages (libzim wheels need Python 3.11+)
+        run: python -m pip install pypdf ${{ matrix.python != '3.9' && 'libzim' || '' }}
+      - name: Forge acceptance tests (fault injection, resume, verify, lock)
+        run: python -m unittest tests.test_forge -v
+      - name: Field knowledge tests (index, add/remove, retrieval, citations, signed links)
+        run: python -m unittest tests.test_forge_index tests.test_library -v
+      - name: CLI smoke test via launcher (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call forge\forge.cmd --version || exit /b 1
+          call forge\forge.cmd init "%RUNNER_TEMP%\BBV" --label CI || exit /b 1
+          call forge\forge.cmd status "%RUNNER_TEMP%\BBV" || exit /b 1
+          call forge\forge.cmd verify "%RUNNER_TEMP%\BBV" || exit /b 1
+          call forge\forge.cmd env "%RUNNER_TEMP%\BBV" --shell setx || exit /b 1
+          call forge\forge.cmd profiles || exit /b 1
+      - name: CLI smoke test (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          python forge/forge.py init "$RUNNER_TEMP/BBV" --label CI
+          python forge/forge.py status "$RUNNER_TEMP/BBV"
+          python forge/forge.py verify "$RUNNER_TEMP/BBV"
+          python forge/forge.py profiles
+  windows-live-fetch:
+    # workflow_dispatch only works once this file is on main; until then forge-* branch pushes run it.
+    if: (github.event_name == 'workflow_dispatch' && inputs.live_fetch) || (github.event_name == 'push' && startsWith(github.ref_name, 'forge-'))
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: projects/blackbox-ghostlink
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Real upstream fetch on Windows (Kiwix ZIM + Ollama model + kiwix-serve.exe) and verify
+        shell: cmd
+        run: |
+          call forge\forge.cmd init "%RUNNER_TEMP%\LIVE" --label LIVE || exit /b 1
+          call forge\forge.cmd fetch "%RUNNER_TEMP%\LIVE" --profile test --only zimgit-water ai-all-minilm rt-kiwix-windows || exit /b 1
+          call forge\forge.cmd verify "%RUNNER_TEMP%\LIVE" --strict || exit /b 1
+          type "%RUNNER_TEMP%\LIVE\MANIFEST.sha256"
+      - name: Document index on Windows (PDFs inside the real ZIM)
+        shell: cmd
+        run: |
+          python -m pip install pypdf libzim || exit /b 1
+          call forge\forge.cmd index "%RUNNER_TEMP%\LIVE" || exit /b 1
+          call forge\forge.cmd verify "%RUNNER_TEMP%\LIVE" --strict || exit /b 1
+      - name: Launcher on Windows (real kiwix-serve.exe from the Vault, app, cited answer, clean stop)
+        run: python tools/launcher_smoke.py --vault "${{ runner.temp }}\LIVE" --services kiwix,app --question "How do I kill Giardia in drinking water?"

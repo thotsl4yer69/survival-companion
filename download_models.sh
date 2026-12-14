@@ -341,14 +341,8 @@ if [ "$MODELS_OK" = true ]; then
     echo "  ✓ Whisper (Speech-to-text)"
     echo "  ✓ Piper (Text-to-speech)"
     echo ""
-    echo "Your Survival Companion is ready to run!"
-    echo ""
-    echo "Start the server:"
-    if [ "$REMOTE_MODE" = true ]; then
-        echo "  ssh ${PI_USER}@${PI_IP} 'cd ${TARGET_DIR%/personas*} && node server.js'"
-    else
-        echo "  cd ${PROJECT_ROOT} && node server.js"
-    fi
+    echo "These are legacy Survival Companion model assets. The legacy server is retired."
+    echo "For BLACKBOX Ghostlink deployment, see projects/blackbox-ghostlink/README.md."
 else
     print_error "Some models failed verification"
     echo "Please check the error messages above and retry."

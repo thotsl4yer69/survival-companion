@@ -1,0 +1,44 @@
+{
+  "id": "tent-pole-splint",
+  "title": "Tent pole repair sleeve",
+  "category": "repair",
+  "description": "Slides over a cracked or broken tent pole section and holds it straight until you get home. Chamfered both ends inside and out.",
+  "scad": "part.scad",
+  "params": {
+    "pole_d": {
+      "label": "Pole diameter",
+      "unit": "mm",
+      "default": 8.5,
+      "min": 6,
+      "max": 16,
+      "step": 0.1,
+      "type": "number"
+    },
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 100,
+      "min": 60,
+      "max": 160,
+      "step": 5,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Wall",
+      "unit": "mm",
+      "default": 2,
+      "min": 1.6,
+      "max": 3.5,
+      "step": 0.1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print upright. 4 walls, 100% infill. Tape over each end once it is on the pole."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.1"
+}

@@ -1,0 +1,53 @@
+{
+  "id": "pipe-clip",
+  "title": "Pipe and cable clip",
+  "category": "water",
+  "description": "Snap-in clip that fixes a pipe, hose or cable bundle to a wall or post with two screws. Filleted where the ring meets the base, a chamfered mouth so the pipe snaps in without cracking it, and countersunk screw holes.",
+  "scad": "part.scad",
+  "params": {
+    "pipe_d": {
+      "label": "Pipe or bundle diameter",
+      "unit": "mm",
+      "default": 20,
+      "min": 6,
+      "max": 50,
+      "step": 0.5,
+      "type": "number"
+    },
+    "width": {
+      "label": "Clip width",
+      "unit": "mm",
+      "default": 12,
+      "min": 6,
+      "max": 30,
+      "step": 1,
+      "type": "number"
+    },
+    "screw_d": {
+      "label": "Screw size",
+      "unit": "mm",
+      "default": 4,
+      "min": 2.5,
+      "max": 6,
+      "step": 0.5,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Ring wall",
+      "unit": "mm",
+      "default": 2.6,
+      "min": 1.8,
+      "max": 4,
+      "step": 0.2,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print standing on its side as modelled (the profile flat on the bed). 4 walls, 30% infill. The screw holes bridge without supports."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "2.0"
+}

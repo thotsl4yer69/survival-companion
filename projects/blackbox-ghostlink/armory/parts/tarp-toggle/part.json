@@ -1,0 +1,44 @@
+{
+  "id": "tarp-toggle",
+  "title": "Tarp toggle",
+  "category": "shelter",
+  "description": "Adds a tie-out point anywhere on a tarp or groundsheet without holes: push the fabric round one end, loop the cord over the waist.",
+  "scad": "part.scad",
+  "params": {
+    "length": {
+      "label": "Length",
+      "unit": "mm",
+      "default": 50,
+      "min": 30,
+      "max": 80,
+      "step": 2,
+      "type": "number"
+    },
+    "width": {
+      "label": "Width",
+      "unit": "mm",
+      "default": 14,
+      "min": 8,
+      "max": 24,
+      "step": 1,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 8,
+      "min": 5,
+      "max": 12,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 100% infill (it is small)."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

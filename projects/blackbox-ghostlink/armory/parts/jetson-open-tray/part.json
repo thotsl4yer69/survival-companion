@@ -1,0 +1,16 @@
+{
+  "id": "jetson-open-tray",
+  "title": "Jetson Orin open tray",
+  "category": "computing",
+  "description": "Open, ventilated tray that holds the Jetson Orin Nano developer kit with tie-down slots.",
+  "scad": "../../../hardware/jetson_open_tray.scad",
+  "params": {},
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. Leave the fan side open for airflow."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

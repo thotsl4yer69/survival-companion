@@ -2,13 +2,20 @@
 """BLACKBOX/GHOSTLINK: offline-first operations gateway (Python standard library)."""
 from __future__ import annotations
 
+import hashlib
 import hmac
 import html
+import http.client
 import ipaddress
 import json
 import math
 import os
+import queue
 import re
+import shutil
+import socket
+import ssl
+import node_identity
 import sqlite3
 import sys
 import tempfile
@@ -24,10 +31,41 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.4.0"
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+import library  # noqa: E402  (FIELD-KNOWLEDGE: Vault retrieval, cited answers, signed source links)
+import guides  # noqa: E402  (GUIDES: the library by topic, every document A to Z)
+import protocols  # noqa: E402  (FIRST AID: fixed Australian first aid cards, shown before any search or model text)
+import places  # noqa: E402  (MAP: offline place search built from the Vault's own maps)
+import sdr  # noqa: E402  (RECEIVER: a USB RTL-SDR dongle, receive only)
+from armory import build as armory  # noqa: E402  (ARMORY: parametric survival prints)
+
+VERSION = "0.5.2"
+VENDOR = ROOT / "vendor"
+VENDOR_TYPES = {".mjs": "application/javascript", ".js": "application/javascript", ".css": "text/css",
+                ".pbf": "application/x-protobuf", ".png": "image/png", ".json": "application/json",
+                ".woff2": "font/woff2", ".txt": "text/plain"}
+GLYPH_RANGE = re.compile(r"/vendor/fonts/[A-Za-z0-9 ]{1,60}/\d{1,5}-\d{1,5}\.pbf")
+LIBRARY_LINK = re.compile(r"/library/(c|d)/(\d{1,12})/([A-Za-z0-9_-]{22})/(.*)")
+RANGE = re.compile(r"bytes=(\d*)-(\d*)")
+SAFE_CTYPE = re.compile(r"[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+(?:\s*;\s*[A-Za-z0-9_-]+=[A-Za-z0-9_.+\-\"]+)*")
 MAX_BODY = 65536
+MAX_DRAIN = 16 * MAX_BODY        # an oversized body up to this size is read and discarded so the client gets the 400
+# Words that carry no search meaning in a question ("How do I make water safe to drink?" -> make water safe drink).
+STOPWORDS = frozenset("""a about after again all am an and any are as at be because been before being between both but by
+can could did do does doing down during each few for from further had has have having he her here hers him his how i if
+in into is it its itself just me more most my myself no nor not now of off on once only or other our ours out over own
+same she should so some such than that the their them then there these they this those through to too under until up
+very was we were what when where which while who whom why will with would you your yours""".split())
 SAFE_RECIPIENT = re.compile(r"^(broadcast|![0-9a-fA-F]{8})$")
 UTC = lambda: datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def disposition(kind, name):
+    """Content-Disposition that never breaks on non-ASCII names (RFC 6266 filename* plus an ASCII fallback)."""
+    name = re.sub(r"[\x00-\x1f\x7f\"\\/]", "_", name)[:120] or "file"
+    ascii_name = name.encode("ascii", "replace").decode("ascii").replace("?", "_")
+    return f'{kind}; filename="{ascii_name}"; filename*=UTF-8\'\'{urllib.parse.quote(name, safe="")}'
 
 
 def bad_text(value, label, maxlen, *, allow_empty=False):
@@ -118,6 +156,7 @@ class Store:
               id INTEGER PRIMARY KEY, name TEXT NOT NULL, latitude REAL NOT NULL,
               longitude REAL NOT NULL, category TEXT NOT NULL DEFAULT 'location',
               notes TEXT NOT NULL DEFAULT '', created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
+            CREATE TABLE IF NOT EXISTS node_sequences(node TEXT PRIMARY KEY, seq INTEGER NOT NULL);
             CREATE TABLE IF NOT EXISTS telemetry(
               id INTEGER PRIMARY KEY, node_id TEXT NOT NULL, captured TEXT NOT NULL,
               values_json TEXT NOT NULL);
@@ -214,21 +253,51 @@ class Store:
             db.commit()
 
     def search_knowledge(self, term, limit=12):
-        term = bad_text(term, "Search", 120)
-        tokens = re.findall(r"[\w-]+", term, flags=re.UNICODE)[:10]
-        if not tokens:
+        """Ranked search that accepts plain questions.
+
+        Stop words are dropped and the remaining terms are OR-ed, so a document needs only some of them;
+        bm25 ranks documents matching more (and rarer) terms first. Terms of 3+ characters also match as
+        prefixes ("drink" finds "drinking").
+        """
+        term = bad_text(term, "Search", 500)
+        tokens = [t.lower() for t in re.findall(r"[\w-]+", term, flags=re.UNICODE)]
+        keys = list(dict.fromkeys(t for t in tokens if t not in STOPWORDS)) or list(dict.fromkeys(tokens))
+        keys = keys[:10]
+        if not keys:
             return []
         if self.fts:
-            expression = " AND ".join('"' + t.replace('"', '') + '"' for t in tokens)
+            expression = " OR ".join('"' + t.replace('"', '') + '"' + ("*" if len(t) >= 3 else "") for t in keys)
             try:
                 return self.query("SELECT slug,title,substr(body,1,2400) AS body "
                                   "FROM knowledge_fts WHERE knowledge_fts MATCH ? "
                                   "ORDER BY bm25(knowledge_fts) LIMIT ?", (expression, limit))
             except sqlite3.OperationalError:
                 pass
-        needle = "%" + "%".join(tokens) + "%"
-        return self.query("SELECT slug,title,substr(body,1,2400) AS body FROM knowledge "
-                          "WHERE title LIKE ? OR body LIKE ? ORDER BY title LIMIT ?", (needle, needle, limit))
+        scored = []
+        for row in self.query("SELECT slug,title,body FROM knowledge"):
+            text = (row["title"] + "\n" + row["body"]).lower()
+            hits = sum(1 for k in keys if k in text)
+            if hits:
+                scored.append((-hits, row["title"].lower(), {"slug": row["slug"], "title": row["title"],
+                                                              "body": row["body"][:2400]}))
+        scored.sort(key=lambda item: item[:2])
+        return [item[2] for item in scored[:limit]]
+
+    def search_knowledge_any(self, words, limit=8):
+        """Notes matching ANY of the words (the library re-ranks them); search_knowledge keeps AND semantics."""
+        tokens = [w for w in words if isinstance(w, str) and re.fullmatch(r"[\w-]{1,60}", w, flags=re.UNICODE)][:16]
+        if not tokens:
+            return []
+        if self.fts:
+            expression = " OR ".join('"' + t + '"' for t in tokens)
+            try:
+                return self.query("SELECT slug,title,body FROM knowledge_fts WHERE knowledge_fts MATCH ? "
+                                  "ORDER BY bm25(knowledge_fts) LIMIT ?", (expression, limit))
+            except sqlite3.OperationalError:
+                pass
+        clauses = " OR ".join("title LIKE ? OR body LIKE ?" for _ in tokens)
+        args = tuple(x for t in tokens for x in ("%" + t + "%", "%" + t + "%"))
+        return self.query(f"SELECT slug,title,body FROM knowledge WHERE {clauses} ORDER BY title LIMIT ?", args + (limit,))
 
     def backup(self, destination):
         destination = Path(destination)
@@ -316,7 +385,8 @@ def estimate_power(x):
 
 @contextmanager
 def open_mbtiles(path):
-    con=sqlite3.connect(f"file:{urllib.parse.quote(str(path))}?mode=ro",uri=True)
+    # as_uri() gives file:///E:/... on Windows and file:///... elsewhere (percent-encoded), read-only.
+    con=sqlite3.connect(Path(path).resolve().as_uri()+"?mode=ro",uri=True)
     try:yield con
     finally:con.close()
 
@@ -380,10 +450,11 @@ th{background:#dbeae4}.warning{border:2px solid #a86b15;padding:13px;background:
 
 
 class Blackbox:
-    def __init__(self, db_path=None, *, token=None, node_key=None, ha_url=None, ha_token=None, model=None, radio_enabled=False, serial_port=None, mbtiles=None):
+    def __init__(self, db_path=None, *, token=None, node_registry=None, ha_url=None, ha_token=None, model=None, radio_enabled=False, serial_port=None, mbtiles=None,
+                 vault=None, kiwix_url=None, ollama_url=None, embed_model=None):
         self.store = Store(db_path or os.environ.get("BLACKBOX_DB", str(ROOT / "blackbox.sqlite3")))
         self.token = token if token is not None else os.environ.get("BLACKBOX_TOKEN", "")
-        self.node_key = node_key if node_key is not None else os.environ.get("BLACKBOX_NODE_KEY", "")
+        self.node_registry = node_registry or os.environ.get("BLACKBOX_NODE_REGISTRY")
         self.ha_url = (ha_url if ha_url is not None else os.environ.get("BLACKBOX_HA_URL", "")).rstrip("/")
         self.ha_token = ha_token if ha_token is not None else os.environ.get("BLACKBOX_HA_TOKEN", "")
         self.model = model if model is not None else os.environ.get("BLACKBOX_OLLAMA_MODEL", "")
@@ -394,6 +465,303 @@ class Blackbox:
         self.radio_error = ""
         self.worker = None
         self.started = time.monotonic()
+        self.library = library.Library(
+            vault=vault if vault is not None else os.environ.get("BLACKBOX_VAULT", ""),
+            kiwix_url=kiwix_url or os.environ.get("BLACKBOX_KIWIX_URL") or library.DEFAULT_KIWIX_URL,
+            ollama_url=ollama_url or os.environ.get("BLACKBOX_OLLAMA_URL") or library.DEFAULT_OLLAMA_URL,
+            model=self.model, embed_model=embed_model if embed_model is not None else os.environ.get("BLACKBOX_EMBED_MODEL", ""),
+            local_search=self.store.search_knowledge_any)
+        # Source links are opened in new tabs, which cannot send the Bearer token: they carry an expiring HMAC.
+        key = hashlib.sha256(b"blackbox-library-links-v1\0" + self.token.encode("utf-8")).digest() if self.token else os.urandom(32)
+        self.links = library.LinkSigner(key)
+        self.armory_slot = threading.BoundedSemaphore(1)
+        self.preview_slot = threading.BoundedSemaphore(1)    # live previews never queue behind a long build
+        self.answers = library.AskJobs(self.library)
+        self.guides = guides.Guides(self.library, self.link_for)
+        places_db = os.environ.get("BLACKBOX_PLACES_DB") or str(self.store.path.with_name("places.sqlite3"))
+        self.places = places.Places(Path(places_db), self.vault_maps)
+        self.receiver = sdr.Receiver(Path(os.environ.get("BLACKBOX_STATE_DIR") or self.store.path.parent))
+        self._armory_build = {"state": "idle"}
+        self._armory_build_lock = threading.Lock()
+
+    def link_for(self, ref):
+        """A signed /library/... URL for a passage reference (None for local notes, which open in the app)."""
+        kind = ref.get("kind")
+        if kind == "zim":
+            book = ref.get("book", "")
+            if ref.get("uuid"):
+                try:
+                    book = next((b["book"] for b in self.library.kiwix.books() if b["id"] == ref["uuid"]), book)
+                except library.ServiceError:
+                    pass
+            return self.links.book_url(book, ref.get("path", ""), ref.get("page"))
+        if kind == "file" and self.library.files.resolve(ref.get("path", ""), ("docs/", "armory/")):
+            return self.links.file_url(ref["path"], ref.get("page"))
+        return None
+
+    def ask(self, question, use_model=True, model=None):
+        question = bad_text(question, "Question", 500)
+        return self.library.ask(question, use_model=use_model, link=self.link_for, model=model)
+
+    def start_answer(self, question, model=None):
+        question = bad_text(question, "Question", 500)
+        return self.answers.start(question, model=model, link=self.link_for)
+
+    def library_search(self, question):
+        question = bad_text(question, "Search", 500)
+        if not self.library.slots.acquire(timeout=2):
+            raise library.Busy("BLACKBOX is busy answering; try again shortly")
+        try:
+            passages, diag = self.library.retrieve(question, k=10)
+        finally:
+            self.library.slots.release()
+        return {"query": question, "retrieval": diag, "results": [
+            {"n": i, "kind": p.kind, "title": p.title, "source": p.source, "heading": p.heading, "page": p.page,
+             "text": p.text, "ref": p.ref, "url": self.link_for(p.ref), "score": round(p.score, 3)}
+            for i, p in enumerate(passages, 1)]}
+
+    def armory_catalog(self):
+        """Published parts (from the Vault) with signed download links, plus the operator's own print files."""
+        index, records = self.library.files.load()
+        manifest, published = {}, False
+        if self.library.vault:
+            path = self.library.files.resolve(armory.VAULT_BASE + "/manifest.json", ("armory/",))
+            if path:
+                try:
+                    manifest, published = json.loads(path.read_text(encoding="utf-8")), True
+                except (OSError, ValueError):
+                    manifest = {}
+        def link(rel):
+            return self.links.file_url(rel) if rel in records else None
+        parts = []
+        for part in manifest.get("parts", []):
+            base = f"{armory.VAULT_BASE}/{part['id']}/"
+            outputs = []
+            for out in part.get("outputs", []):
+                outputs.append({"variant": out.get("variant", ""), "stl": link(base + out["stl"]),
+                                "preview": link(base + out["preview"]), "mesh": out.get("mesh", {}),
+                                "fits": out.get("fits", {}),
+                                "gcode": [dict(g, url=link(base + g["gcode"])) for g in out.get("gcode", [])]})
+            parts.append({k: part.get(k) for k in ("id", "title", "category", "description", "licence", "commercial",
+                                                   "author", "version", "params", "print", "customisable")}
+                         | {"outputs": outputs})
+        local = armory.load_parts()
+        for pid, spec in local.items():      # parts in this software but not yet published to the Vault
+            if not any(p["id"] == pid for p in parts):
+                parts.append({k: spec.get(k) for k in ("id", "title", "category", "description", "licence",
+                                                       "commercial", "author", "version", "params", "print")}
+                             | {"outputs": [], "customisable": True})
+        bundled = armory.bundled_previews()
+        for part in parts:
+            part["variants"] = [v["id"] for v in armory.variants(local[part["id"]])] if part["id"] in local else []
+            part["customisable"] = part["id"] in local
+            pieces = (bundled.get(part["id"]) or {}).get("pieces") or {}
+            part["pictures"] = [{"variant": v, "url": "/armory/previews/" + piece["png"], "bbox_mm": piece.get("bbox_mm"),
+                                 "volume_cm3": piece.get("volume_cm3")} for v, piece in sorted(pieces.items())]
+        user = [{"path": rel, "name": rel.split("/", 2)[-1], "size": rec.get("size", 0), "url": self.links.file_url(rel)}
+                for rel, rec in sorted(records.items()) if rel.startswith("armory/user/")]
+        return {"published": published, "built_utc": manifest.get("built_utc", ""),
+                "printers": manifest.get("printers") or {k: {"title": v["title"], "bed_mm": v["bed_mm"]}
+                                                         for k, v in armory.load_printers().items()},
+                "tools": {"openscad": bool(armory.find_openscad()), "orcaslicer": bool(armory.find_orca())},
+                "build": self.armory_build_state(), "build_blocker": self.armory_build_blocker(),
+                "parts": sorted(parts, key=lambda p: (p["category"], p["title"])), "user_files": user}
+
+    def armory_build_blocker(self):
+        """Why the part library cannot be built from the app right now, in plain words (None if it can)."""
+        vault = self.library.vault
+        if not vault:
+            return "No Vault is connected, so there is nowhere to store the built parts."
+        if not armory.find_openscad():
+            return ("OpenSCAD is not installed on this computer. Install it from openscad.org (or set OPENSCAD "
+                    "to its path) and restart BLACKBOX, or build the parts on the Forge PC.")
+        meta = vault / ".forge"
+        if not os.access(vault, os.W_OK) or (meta.exists() and not os.access(meta, os.W_OK)):
+            return ("This Vault is read-only here (the recommended field setup). Build the parts on the Forge "
+                    "PC, where the Vault is writable.")
+        return None
+
+    def armory_build_state(self):
+        with self._armory_build_lock:
+            state = dict(self._armory_build)
+        state["log"] = list(state.get("log", []))[-8:]
+        if state.get("started"):
+            state["elapsed_s"] = round((state.get("ended") or time.monotonic()) - state["started"], 1)
+        state.pop("started", None)
+        state.pop("ended", None)
+        return state
+
+    def armory_build_start(self):
+        blocker = self.armory_build_blocker()
+        if blocker:
+            raise armory.ToolMissing(blocker) if "OpenSCAD" in blocker else ValueError(blocker)
+        with self._armory_build_lock:
+            if self._armory_build.get("state") == "running":
+                raise library.Busy("The part library is already being built")
+            self._armory_build = {"state": "running", "done": 0, "total": len(armory.load_parts()), "part": "",
+                                  "title": "", "slicing": bool(armory.find_orca()), "log": [], "error": None,
+                                  "started": time.monotonic(), "ended": None}
+        threading.Thread(target=self._armory_build_run, name="blackbox-armory-build", daemon=True).start()
+        return self.armory_build_state()
+
+    def _armory_build_run(self):
+        state = self._armory_build
+
+        def log(line):
+            with self._armory_build_lock:
+                state["log"] = (state["log"] + [str(line)[:300]])[-40:]
+
+        def progress(update):
+            with self._armory_build_lock:
+                state.update({k: update[k] for k in ("done", "total", "part", "title", "slicing") if k in update})
+
+        try:
+            armory.publish(self.library.vault, slice_parts=True, log=log, progress=progress)
+            outcome = {"state": "done"}
+            self.store.event("armory", f"Part library built from the app: {state.get('total')} part(s)")
+        except armory.ArmoryError as err:
+            outcome = {"state": "error", "error": str(err)[:300]}
+        except Exception as err:  # forge.LockedError / ReadOnlyVaultError and anything unexpected
+            name = type(err).__name__
+            if name == "LockedError":
+                message = "Forge is updating this Vault right now. Try again when it has finished."
+            elif name == "ReadOnlyVaultError":
+                message = "This Vault is read-only here. Build the parts on the Forge PC."
+            else:
+                message = f"Build failed: {str(err)[:250] or name}"
+                print("BLACKBOX armory build error:", repr(err)[:300], file=sys.stderr, flush=True)
+            outcome = {"state": "error", "error": message}
+        with self._armory_build_lock:
+            state.update(outcome, ended=time.monotonic())
+
+    def armory_preview(self, data):
+        """PNG of a part at custom parameters, for the Customise panel. Returns (png bytes, mesh report)."""
+        parts = armory.load_parts()
+        part_id = data.get("part")
+        if not isinstance(part_id, str) or part_id not in parts:
+            raise ValueError("Unknown part")
+        spec = parts[part_id]
+        params = {k: float(v["default"]) for k, v in (spec.get("params") or {}).items()}
+        params.update(armory.check_params(spec, data.get("params") or {}))
+        variant = data.get("variant", "") or ""
+        if variant not in [v["id"] for v in armory.variants(spec)]:
+            raise ValueError("Unknown variant")
+        if not self.preview_slot.acquire(timeout=20):
+            raise library.Busy("Another preview is still rendering")
+        try:
+            return armory.preview_bytes(spec, params, variant, timeout=90)
+        finally:
+            self.preview_slot.release()
+
+    def armory_render(self, data):
+        """Build a customised part on this machine. Returns (bytes, filename, content type)."""
+        parts = armory.load_parts()
+        part_id = data.get("part")
+        if not isinstance(part_id, str) or part_id not in parts:
+            raise ValueError("Unknown part")
+        spec = parts[part_id]
+        params = {k: float(v["default"]) for k, v in (spec.get("params") or {}).items()}
+        params.update(armory.check_params(spec, data.get("params") or {}))
+        variant = data.get("variant", "") or ""
+        if variant not in [v["id"] for v in armory.variants(spec)]:
+            raise ValueError("Unknown variant")
+        printer = data.get("printer") or ""
+        material = (data.get("material") or spec["print"]["material"]).lower()
+        if printer and printer not in armory.load_printers():
+            raise ValueError("Unknown printer")
+        if material not in armory.MATERIALS:
+            raise ValueError("Unknown material")
+        if not self.armory_slot.acquire(timeout=30):
+            raise library.Busy("Another part is being built; try again in a minute")
+        try:
+            with tempfile.TemporaryDirectory(prefix="armory-") as tmp:
+                name = armory.output_name(spec, variant) + "-custom"
+                stl = Path(tmp) / (name + ".stl")
+                report = armory.render(spec, params, stl, variant=variant, timeout=180)
+                if not printer:
+                    return stl.read_bytes(), name + ".stl", "model/stl", report
+                if not armory.fits(report, armory.load_printers()[printer]):
+                    raise ValueError(f"This part ({report['bbox_mm']} mm) does not fit the {printer} build volume")
+                gcode = Path(tmp) / f"{name}__{printer}__{material}.gcode"
+                info = armory.slice_stl(stl, printer, material, gcode, timeout=600)
+                return gcode.read_bytes(), gcode.name, "text/x-gcode", dict(report, slice=info)
+        finally:
+            self.armory_slot.release()
+
+    def vault_maps(self):
+        """Paths of the Vault's vector maps (PMTiles), for the place index."""
+        try:
+            _, records = self.library.files.load()
+        except (library.ServiceError, OSError, ValueError):
+            return []
+        out = []
+        for rel in sorted(records):
+            if rel.startswith("maps/") and rel.endswith(".pmtiles"):
+                path = self.library.files.resolve(rel, ("maps/",))
+                if path:
+                    out.append(Path(path))
+        return out
+
+    def place_query(self, query):
+        """GET /api/places?q=…&lat=…&lon=… (search) or ?near=hospital&lat=…&lon=… (nearest essentials)."""
+        qs = urllib.parse.parse_qs(query)
+        def number(name, lo, hi):
+            raw = (qs.get(name) or [""])[0].strip()
+            if not raw:
+                return None
+            try:
+                v = float(raw)
+            except ValueError:
+                raise ValueError(f"{name} must be a number") from None
+            if not (lo <= v <= hi) or not math.isfinite(v):
+                raise ValueError(f"{name} out of range")
+            return v
+        lat, lon = number("lat", -90, 90), number("lon", -180, 180)
+        if (lat is None) != (lon is None):
+            raise ValueError("lat and lon go together")
+        status = self.places.ensure()
+        near = (qs.get("near") or [""])[0].strip()
+        if near:
+            if lat is None:
+                raise ValueError("Nearest needs a position (lat and lon)")
+            out = self.places.nearest(near, lat, lon, limit=8)
+        else:
+            out = self.places.search((qs.get("q") or [""])[0], lat, lon, limit=12)
+        out["index"] = status
+        return out
+
+    def maps_catalog(self):
+        """Offline vector maps in the Vault (PMTiles), most detailed first, with long-lived signed links."""
+        _, records = self.library.files.load()
+        maps = []
+        for rel in sorted(records):
+            if not (rel.startswith("maps/") and rel.endswith(".pmtiles")):
+                continue
+            path = self.library.files.resolve(rel, ("maps/",))
+            if not path:
+                continue
+            try:
+                info = library.pmtiles_info(path)
+            except (library.ServiceError, OSError) as error:
+                maps.append({"file": rel, "error": str(error)})
+                continue
+            if info["tile_type"] != "mvt":
+                continue
+            w, s, e, n = info["bounds"]
+            maps.append(dict(info, file=rel, size=records[rel].get("size", 0),
+                             title=rel.rsplit("/", 1)[-1][:-8].replace("-", " ").replace("_", " "),
+                             area=max(e - w, 0) * max(n - s, 0),
+                             url=self.links.file_url(rel, ttl=library.MAP_LINK_TTL, stable=3600)))
+        maps.sort(key=lambda m: (-m.get("maxzoom", 0), m.get("area", 0)))
+        return {"maps": maps, "glyphs": "/vendor/fonts/{fontstack}/{range}.pbf", "sprite": "/vendor/sprites/v4/dark",
+                "available": [] if any("error" not in m for m in maps) else catalogue_maps()}
+
+    def library_status(self):
+        status = self.library.status()
+        books = []
+        for b in status["kiwix"]["books"]:
+            books.append(dict(b, url=self.links.book_url(b["book"], "")))
+        return dict(status, kiwix=dict(status["kiwix"], books=books))
 
     def map_metadata(self):
         if not self.mbtiles or not self.mbtiles.is_file():
@@ -434,6 +802,7 @@ class Blackbox:
                          "capability":"not verified on physical hardware"},
                 "home_assistant":{"configured":bool(self.ha_url and self.ha_token),"mode":"read-only"},
                 "assistant":{"local_model_configured":bool(self.model),"search_available":True},
+                "library":self.library.summary(),
                 "maps":{**self.map_metadata(), "gps_receiver_connected":False},
                 "inventory":{"items":supplies["n"],"below_minimum":supplies["low"] or 0},
                 "pending_radio_messages":pending["n"],
@@ -491,26 +860,15 @@ class Blackbox:
                     "answer":"Search results from locally indexed reference files. No AI inference performed."}
         if not self.model:
             raise ValueError("Local Ollama model not configured; search works without it")
-        context = '\n\n'.join(f'[{d["slug"]}] {d["body"][:1500]}' for d in docs) or "No matching local references."
-        payload = json.dumps({"model":self.model,"stream":False,
-                "prompt":"You are an offline reference assistant. Only cite the supplied references. "
-                          "State uncertainties; never invent procedures or claim to be emergency services. "
-                          "If not supported by references, say so.\n\nReferences:\n"+context+"\n\nQuestion: "+question,
-                "options":{"temperature":0.2,"num_predict":400}}).encode()
-        req = urllib.request.Request("http://127.0.0.1:11434/api/generate",data=payload,
-                                     headers={"Content-Type":"application/json"})
-        # A loopback target is not automatically proxy-safe; environment proxy
-        # variables can forward the entire private prompt outside the machine.
-        # Explicitly disable proxies AND redirects (which could leave loopback).
-        class RejectRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, request, fp, code, msg, headers, newurl):
-                return None
-        opener=urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirect())
-        with opener.open(req,timeout=90) as response:
-            result=json.loads(response.read(1_000_000))
-        return {"mode":"local-ollama","answer":str(result.get("response", ""))[:5000],
-                "sources":[{"slug":x["slug"],"title":x["title"]} for x in docs],
-                "warning":"Model output is not verified emergency or medical guidance."}
+        if library.is_cloud_model({"name": self.model}):
+            raise ValueError("BLACKBOX_OLLAMA_MODEL names an Ollama cloud model; only local models are used")
+        # Model answers take the same path as the Ask page: retrieval from the whole library, an answer that must
+        # cite its sources, and the entailment check; anything that fails is withheld and the sources are quoted.
+        out = dict(self.library.ask(question, model=self.model, link=self.link_for))
+        out.setdefault("sources", [])
+        out["warning"] = out.get("safety_warning") or ("Checked against the cited sources, but not emergency or "
+                                                       "medical advice: follow the sources and local emergency services.")
+        return out
 
 
 def handler_factory():
@@ -528,34 +886,301 @@ def handler_factory():
             self.send_header("X-Frame-Options","DENY")
             self.send_header("X-Permitted-Cross-Domain-Policies","none")
             self.send_header("Content-Security-Policy","default-src 'self'; img-src 'self' data: blob:; style-src 'self'; script-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
-            if filename: self.send_header("Content-Disposition",'attachment; filename="'+filename+'"')
+            if filename: self.send_header("Content-Disposition",disposition("attachment",filename))
             self.end_headers()
             try:self.wfile.write(content)
             except (BrokenPipeError,ConnectionResetError): pass
 
+        def _stream_headers(self, code, ctype, length=None, extra=None):
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            if length is not None: self.send_header("Content-Length", str(length))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("X-Permitted-Cross-Domain-Policies", "none")
+            for key, value in (extra or {}).items(): self.send_header(key, value)
+            self.end_headers()
+
+        def _static_vendor(self, raw):
+            """Bundled offline map libraries, fonts and sprites (same origin, so the CSP stays 'self')."""
+            rel = urllib.parse.unquote(raw)
+            if "\x00" in rel or "\\" in rel or any(part in ("..", ".") for part in rel.split("/")):
+                return self._send(404, {"error": "Not found"})
+            target = (ROOT / "map.js") if rel == "/map.js" else VENDOR.joinpath(*rel.split("/")[2:])
+            ctype = VENDOR_TYPES.get(target.suffix.lower())
+            try:
+                inside = target.resolve().is_relative_to(VENDOR.resolve()) or target == ROOT / "map.js"
+            except (OSError, ValueError):
+                inside = False
+            if not ctype or not inside:
+                return self._send(404, {"error": "Not found"})
+            if not target.is_file():
+                # Glyph ranges that are not bundled (scripts other than Latin): an empty, valid glyph set,
+                # so labels in those scripts are simply not drawn instead of failing the map.
+                if GLYPH_RANGE.fullmatch(rel):
+                    data = b""
+                else:
+                    return self._send(404, {"error": "Not found"})
+            else:
+                data = target.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype + ("; charset=utf-8" if ctype.startswith(("text/", "application/javascript", "application/json")) else ""))
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            try: self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError): pass
+
+        def _library_content(self, raw_path):
+            """Serve a cited source: a ZIM entry via the local kiwix-serve, or a tracked Vault file."""
+            app = self.server.app
+            m = LIBRARY_LINK.fullmatch(raw_path)
+            if not m: return self._send(404, {"error": "Not found"})
+            kind, exp, mac, rest = m.group(1), int(m.group(2)), m.group(3), m.group(4)
+            rng = self.headers.get("Range", "")
+            rng = rng if RANGE.fullmatch(rng.strip()) else None
+            if kind == "c":
+                book_raw, _, entry = rest.partition("/")
+                book = urllib.parse.unquote(book_raw)
+                if not re.fullmatch(r"[\w.()-]{1,200}", book) or not app.links.check("c:" + book, exp, mac):
+                    return self._send(403, {"error": "Link expired or invalid; open the source again from BLACKBOX"})
+                entry = library.clean_content_path(entry)
+                if entry is None: return self._send(404, {"error": "Not found"})
+                try: resp = app.library.kiwix.open(book, entry, rng)
+                except library.ServiceError: return self._send(502, {"error": "Offline library (kiwix-serve) is not running"})
+                with resp:
+                    status = getattr(resp, "status", None) or resp.code
+                    headers = resp.headers
+                    if status in (301, 302, 303, 307, 308):
+                        target = headers.get("Location", "")
+                        prefix = "/content/" + urllib.parse.quote(book, safe="") + "/"
+                        if target.startswith(prefix):
+                            target = target[len(prefix):]
+                        elif target.startswith(("/", "http:", "https:", "//")):
+                            return self._send(404, {"error": "Not found"})
+                        clean = library.clean_content_path(target.split("#")[0].split("?")[0])
+                        if clean is None: return self._send(404, {"error": "Not found"})
+                        self.send_response(302)
+                        self.send_header("Location", app.links.book_url(book, clean))
+                        self.send_header("Content-Length", "0")
+                        self.send_header("Referrer-Policy", "no-referrer")
+                        self.end_headers()
+                        return
+                    if status == 416:
+                        self.send_response(416)
+                        self.send_header("Content-Range", headers.get("Content-Range", "bytes */*").replace("\r", "").replace("\n", ""))
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+                    if status not in (200, 206):
+                        return self._send(404 if status in (400, 404) else 502, {"error": f"Source unavailable (HTTP {status})"})
+                    ctype = headers.get("Content-Type", "application/octet-stream").strip()
+                    if not SAFE_CTYPE.fullmatch(ctype): ctype = "application/octet-stream"
+                    mode, extra = library.content_policy(ctype)
+                    if mode == "attachment": ctype = "application/octet-stream"
+                    if mode == "text": ctype = "text/plain; charset=utf-8"
+                    extra = dict(extra)
+                    for name in ("Content-Range", "Accept-Ranges", "ETag", "Last-Modified"):
+                        if headers.get(name): extra[name] = headers[name].replace("\r", "").replace("\n", "")
+                    if mode in ("attachment", "inline") and ctype.startswith(("application/pdf", "application/octet-stream")):
+                        extra["Content-Disposition"] = disposition("inline" if mode == "inline" else "attachment",
+                                                                   urllib.parse.unquote(entry.rsplit("/", 1)[-1]) or "source")
+                    length = headers.get("Content-Length")
+                    self._stream_headers(status, ctype, int(length) if length and length.isdigit() else None, extra)
+                    try:
+                        while True:
+                            block = resp.read(65536)
+                            if not block: break
+                            self.wfile.write(block)
+                    except (OSError, http.client.HTTPException): pass   # client gone or upstream cut short
+                return
+            rel = urllib.parse.unquote(rest)
+            if not app.links.check("d:" + rel, exp, mac):
+                return self._send(403, {"error": "Link expired or invalid; open the source again from BLACKBOX"})
+            path = app.library.files.resolve(rel, ("docs/", "armory/", "maps/"))
+            if not path: return self._send(404, {"error": "Not found"})
+            size = path.stat().st_size
+            ctype = library.FILE_TYPES.get(path.suffix.lower(), "application/octet-stream")
+            mode, extra = library.content_policy(ctype)
+            extra = dict(extra, **{"Accept-Ranges": "bytes"})
+            if mode == "attachment": ctype = "application/octet-stream"
+            if mode == "text": ctype = "text/plain"
+            extra["Content-Disposition"] = disposition("attachment" if mode == "attachment" else "inline", path.name)
+            start, end, code = 0, size - 1, 200
+            if rng:
+                a, b = RANGE.fullmatch(rng.strip()).groups()
+                if a == "" and b == "": rng = None
+                elif a == "": start, end = max(0, size - int(b)), size - 1
+                else: start, end = int(a), min(int(b) if b else size - 1, size - 1)
+                if rng and (start > end or start >= size):
+                    self.send_response(416); self.send_header("Content-Range", f"bytes */{size}")
+                    self.send_header("Content-Length", "0"); self.end_headers(); return
+                if rng:
+                    code = 206; extra["Content-Range"] = f"bytes {start}-{end}/{size}"
+            self._stream_headers(code, ctype + ("; charset=utf-8" if ctype.startswith("text/") else ""), end - start + 1 if size else 0, extra)
+            try:
+                with open(path, "rb") as handle:
+                    handle.seek(start)
+                    remaining = end - start + 1 if size else 0
+                    while remaining > 0:
+                        block = handle.read(min(65536, remaining))
+                        if not block: break
+                        self.wfile.write(block); remaining -= len(block)
+            except (BrokenPipeError, ConnectionResetError, OSError): pass
+
         def _json(self):
             try: n=int(self.headers.get("Content-Length", "0"))
             except ValueError: raise ValueError("Invalid content length") from None
-            if not 0<n<=MAX_BODY: raise ValueError("JSON body required (maximum 64 KiB)")
+            if not 0<n<=MAX_BODY:
+                if MAX_BODY<n<=MAX_DRAIN:
+                    # Read and discard the oversized body: closing with unread data makes Windows reset the
+                    # connection, and the client would see a network error instead of this 400.
+                    remaining=n
+                    while remaining>0:
+                        chunk=self.rfile.read(min(65536,remaining))
+                        if not chunk:break
+                        remaining-=len(chunk)
+                else:
+                    self.close_connection=True
+                raise ValueError("JSON body required (maximum 64 KiB)")
             if self.headers.get("Content-Type", "").split(";")[0].strip().lower() != "application/json":
                 raise ValueError("Content-Type must be application/json")
-            try: data=json.loads(self.rfile.read(n))
+            self.raw_body=self.rfile.read(n)
+            self.ingress_timer.cancel()
+            try: data=json.loads(self.raw_body)
             except (UnicodeDecodeError,ValueError): raise ValueError("Invalid JSON") from None
             if not isinstance(data,dict): raise ValueError("JSON object required")
             return data
 
-        def _authorised(self, telemetry=False):
-            app=self.server.app
-            expected = app.node_key if telemetry else app.token
-            if telemetry and not expected: return False
-            if not expected: return True
-            value = self.headers.get("X-Node-Key", "") if telemetry else self.headers.get("Authorization", "").removeprefix("Bearer ")
-            return hmac.compare_digest(value,expected)
+        def handle(self):
+            def expire():
+                try:
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    return
+            self.ingress_timer = threading.Timer(self.server.ingress_seconds, expire)
+            self.ingress_timer.daemon = True
+            self.ingress_timer.start()
+            try:
+                super().handle()
+            finally:
+                self.ingress_timer.cancel()
 
-        def _require(self,telemetry=False):
-            if self._authorised(telemetry):return True
-            self._send(401,{"error":"Node key required" if telemetry else "Access token required"})
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            if self.server.tls and (self.command != "POST" or self.path != "/api/telemetry"):
+                self._send(404, {"error":"Telemetry listener"})
+                return False
+            if self.command not in ("PATCH", "POST"):
+                self.ingress_timer.cancel()
+            return True
+
+        def _require(self):
+            expected = self.server.app.token
+            value = self.headers.get("Authorization", "").removeprefix("Bearer ")
+            if not expected or hmac.compare_digest(value.encode(),expected.encode()):
+                return True
+            self._send(401,{"error":"Access token required"})
             return False
+
+        # ---- RECEIVER (RTL-SDR)
+        def _sdr_get(self, path):
+            rx=self.server.app.receiver
+            if path=="/api/sdr/status":return self._send(200,rx.status())
+            if path=="/api/sdr/presets":return self._send(200,sdr.presets())
+            if path=="/api/sdr/scan":return self._send(200,rx.scan_view())
+            if path=="/api/sdr/aircraft":return self._send(200,rx.aircraft_view())
+            if path=="/api/sdr/sensors":return self._send(200,rx.sensors_view())
+            if path=="/api/sdr/recordings":return self._send(200,{"recordings":rx.recordings()})
+            if path=="/api/sdr/audio":return self._sdr_audio(rx)
+            rec=re.fullmatch(r"/api/sdr/recordings/([^/]{1,120})",path)
+            if rec:
+                try:
+                    target=rx.recording_path(urllib.parse.unquote(rec.group(1)))
+                except sdr.SdrError as error:
+                    return self._send(404,{"error":str(error)})
+                size=target.stat().st_size
+                self._stream_headers(200,"audio/wav",size,{"Content-Disposition":disposition("attachment",target.name)})
+                try:
+                    with open(target,"rb") as f:
+                        shutil.copyfileobj(f,self.wfile,1<<16)
+                except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,socket.timeout):
+                    pass
+                return None
+            return self._send(404,{"error":"Not found"})
+
+        def _sdr_audio(self, rx):
+            """Live 16-bit mono PCM (little-endian) while the receiver listens; ends when it stops or retunes."""
+            try:
+                q,rate=rx.subscribe()
+            except sdr.SdrError as error:
+                return self._send(409,{"error":str(error)})
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type","application/octet-stream")
+                self.send_header("X-Sample-Rate",str(rate))
+                self.send_header("Cache-Control","no-store")
+                self.send_header("X-Content-Type-Options","nosniff")
+                self.end_headers()
+                self.close_connection=True
+                while True:
+                    try:
+                        chunk=q.get(timeout=5)
+                    except queue.Empty:
+                        continue
+                    if chunk is None:
+                        break
+                    self.wfile.write(chunk)
+            except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError,socket.timeout,OSError):
+                pass
+            finally:
+                rx.unsubscribe(q)
+            return None
+
+        def _sdr_post(self, path, x):
+            rx=self.server.app.receiver
+            def number(name, lo, hi, *, required=True, cast=float):
+                v=x.get(name)
+                if v is None or v=="":
+                    if required:raise ValueError(f"{name} is required")
+                    return None
+                if isinstance(v,bool) or not isinstance(v,(int,float,str)):raise ValueError(f"{name} must be a number")
+                try:v=cast(float(v))
+                except (TypeError,ValueError):raise ValueError(f"{name} must be a number") from None
+                if not (lo<=v<=hi) or (isinstance(v,float) and not math.isfinite(v)):raise ValueError(f"{name} is out of range")
+                return v
+            if path=="/api/sdr/check":return self._send(200,rx.status(check=True))
+            if path=="/api/sdr/stop":
+                rx.stop();return self._send(200,rx.status())
+            if path=="/api/sdr/listen":
+                gain=x.get("gain")
+                if gain not in (None,"auto"):gain=number("gain",0,60)
+                detail=rx.listen(int(round(number("mhz",0.1,1766)*1e6)),str(x.get("mode") or "nfm"),
+                                 squelch=number("squelch",0,1000,required=False,cast=int),gain=gain,
+                                 ppm=number("ppm",-200,200,required=False,cast=int))
+                return self._send(200,detail)
+            if path=="/api/sdr/record":
+                on=x.get("on")
+                if type(on) is not bool:raise ValueError("on must be true or false")
+                return self._send(200,{"recording":rx.record(on)})
+            if path=="/api/sdr/scan":
+                band=str(x.get("band") or "")
+                if band:return self._send(202,rx.scan(band))
+                start=number("start_mhz",0.1,1766);stop=number("stop_mhz",0.1,1766)
+                step=number("step_khz",1,1000,required=False)
+                return self._send(202,rx.scan("",int(start*1e6),int(stop*1e6),int(step*1e3) if step else None))
+            if path=="/api/sdr/aircraft":
+                lat=number("lat",-90,90,required=False);lon=number("lon",-180,180,required=False)
+                return self._send(202,rx.track_aircraft((lat,lon) if lat is not None and lon is not None else None))
+            if path=="/api/sdr/sensors":return self._send(202,rx.listen_sensors())
+            if path=="/api/sdr/favourites":
+                return self._send(201,{"favourites":rx.add_favourite(x.get("name"),int(round(number("mhz",0.1,1766)*1e6)),str(x.get("mode") or ""))})
+            return self._send(404,{"error":"Not found"})
 
         def do_GET(self):
             p=urllib.parse.urlsplit(self.path)
@@ -567,6 +1192,17 @@ def handler_factory():
                 typ={".html":"text/html",".js":"application/javascript",".css":"text/css",".webmanifest":"application/manifest+json",".svg":"image/svg+xml"}.get(target.suffix,"application/octet-stream")
                 return self._send(200,target.read_bytes(),typ)
             if path=="/api/health":return self._send(200,{"ok":True,"version":VERSION})
+            if path.startswith("/vendor/") or path=="/map.js": return self._static_vendor(path)
+            if path.startswith("/armory/previews/"):
+                name=path.rsplit("/",1)[-1]
+                target=armory.PREVIEWS/name
+                if not armory.PREVIEW_NAME.match(name) or not target.is_file():return self._send(404,{"error":"Not found"})
+                data=target.read_bytes()
+                self._stream_headers(200,"image/png",len(data))
+                try:self.wfile.write(data)
+                except (BrokenPipeError,ConnectionResetError):pass
+                return None
+            if path.startswith("/library/"): return self._library_content(p.path)
             if not path.startswith("/api/"): return self._send(404,{"error":"Not found"})
             if not self._require(): return
             app=self.server.app
@@ -597,6 +1233,37 @@ def handler_factory():
                     return self._send(200,[{"node_id":x["node_id"],"captured":x["captured"],"values":json.loads(x["values_json"])} for x in result])
                 if path=="/api/events":return self._send(200,db.query("SELECT * FROM events ORDER BY id DESC LIMIT 200"))
                 if path=="/api/homeassistant":return self._send(200,app.read_homeassistant())
+                if path=="/api/library/status":return self._send(200,app.library_status())
+                if path=="/api/armory":return self._send(200,app.armory_catalog())
+                if path=="/api/armory/build":return self._send(200,app.armory_build_state())
+                if path=="/api/guides":return self._send(200,app.guides.topics())
+                if path=="/api/protocols":return self._send(200,protocols.catalogue())
+                topic=re.fullmatch(r"/api/guides/([a-z-]{2,30})",path)
+                if topic:
+                    try:
+                        return self._send(200,app.guides.topic(topic.group(1)))
+                    except KeyError:
+                        return self._send(404,{"error":"No such topic"})
+                if path=="/api/documents":
+                    qs=urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    def one(name,default=""):
+                        return (qs.get(name) or [default])[0][:200]
+                    try:
+                        offset=int(one("offset","0") or 0)
+                    except ValueError:
+                        raise ValueError("offset must be a number")
+                    return self._send(200,app.guides.documents(one("q"),one("source"),offset,50))
+                job=re.fullmatch(r"/api/ask/jobs/([A-Za-z0-9_-]{8,24})",path)
+                if job:
+                    view=app.answers.get(job.group(1))
+                    return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
+                if path.startswith("/api/sdr/"):return self._sdr_get(path)
+                if path=="/api/maps":return self._send(200,app.maps_catalog())
+                if path=="/api/places":return self._send(200,app.place_query(p.query))
+                if path=="/api/places/status":return self._send(200,dict(app.places.ensure(),essentials=places.ESSENTIAL_LABELS))
+                if path=="/api/library/search":
+                    q=urllib.parse.parse_qs(p.query).get("q",[""])[0]
+                    return self._send(200,app.library_search(q))
                 if path=="/api/field-report":
                     return self._send(200,field_report(db,app.status()),"text/html","blackbox-field-report.html")
                 if path=="/api/backup":
@@ -606,15 +1273,26 @@ def handler_factory():
                 return self._send(404,{"error":"Not found"})
             except ValueError as error:
                 return self._send(400,{"error":str(error)[:250]})
-            except (urllib.error.URLError,TimeoutError) as error:
+            except (urllib.error.URLError,TimeoutError,library.ServiceError) as error:
                 return self._send(502,{"error":str(error)[:250]})
+            except PermissionError:
+                return self._send(401,{"error":"Telemetry authentication failed"})
+            except library.Busy as error:
+                return self._send(503,{"error":str(error)})
             except sqlite3.DatabaseError:
                 return self._send(500,{"error":"Database error"})
+            except Exception as error:  # never drop the connection without an answer
+                print("BLACKBOX internal error:", repr(error)[:300], file=sys.stderr, flush=True)
+                return self._send(500,{"error":"Internal error"})
 
         def do_POST(self):
             path=urllib.parse.urlsplit(self.path).path
             is_node=path=="/api/telemetry"
-            if not self._require(is_node):return
+            if is_node:
+                if not isinstance(self.connection, ssl.SSLSocket) or not self.server.app.node_registry:
+                    return self._send(401,{"error":"Signed telemetry requires the TLS node listener"})
+            elif not self._require():
+                return
             app=self.server.app
             db=app.store
             try:
@@ -655,7 +1333,8 @@ def handler_factory():
                     db.execute("INSERT INTO waypoints(name,latitude,longitude,category,notes) VALUES(?,?,?,?,?)",(name,lat,lon,cat,notes))
                     return self._send(201,{"ok":True})
                 if path=="/api/telemetry":
-                    node=bad_text(x.get("node_id"),"Node ID",64)
+                    node=x.get("node_id")
+                    node_identity.verify(app.node_registry,node,self.headers.get("X-Node-Signature",""),self.raw_body)
                     if not re.fullmatch(r"[A-Za-z0-9_-]+",node):raise ValueError("Node ID contains invalid characters")
                     values=x.get("values")
                     if not isinstance(values,dict) or not values or len(values)>24:raise ValueError("values must be a small object")
@@ -663,24 +1342,82 @@ def handler_factory():
                     for key,val in values.items():
                         if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}",key):raise ValueError("Invalid metric name")
                         checked[key]=safe_number(val,key,-1e12,1e12)
-                    db.execute("INSERT INTO telemetry(node_id,captured,values_json) VALUES(?,?,?)",(node,UTC(),json.dumps(checked)))
-                    db.execute("DELETE FROM telemetry WHERE id NOT IN (SELECT id FROM telemetry ORDER BY id DESC LIMIT 10000)")
+                    node_identity.record(db,node,x.get("seq"),UTC(),json.dumps(checked))
                     return self._send(201,{"ok":True,"node_id":node})
                 if path=="/api/assistant":
                     use_model=x.get("use_model",False)
                     if type(use_model) is not bool:raise ValueError("use_model must be boolean")
                     return self._send(200,app.assist(x.get("question"),use_model))
+                if path=="/api/armory/preview":
+                    try:
+                        png,report=app.armory_preview(x)
+                    except armory.ToolMissing as error:
+                        return self._send(503,{"error":str(error)})
+                    except armory.ArmoryError as error:
+                        return self._send(400,{"error":str(error)[:300]})
+                    self.send_response(200)
+                    self.send_header("Content-Type","image/png")
+                    self.send_header("Content-Length",str(len(png)))
+                    self.send_header("Cache-Control","no-store")
+                    self.send_header("X-Content-Type-Options","nosniff")
+                    self.send_header("X-Part-Size",json.dumps({"bbox_mm":report["bbox_mm"],"volume_cm3":round(report["volume_mm3"]/1000,1),
+                                                              "fits":{k:armory.fits(report,v) for k,v in armory.load_printers().items()}}))
+                    self.end_headers()
+                    try:self.wfile.write(png)
+                    except (BrokenPipeError,ConnectionResetError):pass
+                    return None
+                if path=="/api/armory/render":
+                    try:
+                        body,filename,ctype,report=app.armory_render(x)
+                    except armory.ToolMissing as error:
+                        return self._send(503,{"error":str(error)})
+                    except armory.ArmoryError as error:
+                        return self._send(400,{"error":str(error)[:300]})
+                    db.event("armory","Custom part built: "+filename)
+                    return self._send(200,body,ctype,filename)
+                if path.startswith("/api/sdr/"):return self._sdr_post(path,x)
+                if path=="/api/ask/jobs":
+                    model=x.get("model")
+                    if model is not None and type(model) is not str:raise ValueError("model must be a model name")
+                    return self._send(202,app.start_answer(x.get("question"),model or None))
+                if path=="/api/armory/build":
+                    try:
+                        return self._send(202,app.armory_build_start())
+                    except armory.ToolMissing as error:
+                        return self._send(503,{"error":str(error)})
+                    except library.Busy as error:
+                        return self._send(409,{"error":str(error)})
+                    except ValueError as error:
+                        return self._send(409,{"error":str(error)})
+                if path=="/api/ask":
+                    use_model=x.get("use_model",True)
+                    if type(use_model) is not bool:raise ValueError("use_model must be boolean")
+                    model=x.get("model")
+                    if model is not None and type(model) is not str:raise ValueError("model must be a model name")
+                    return self._send(200,app.ask(x.get("question"),use_model,model or None))
                 return self._send(404,{"error":"Not found"})
+            except PermissionError:
+                return self._send(401,{"error":"Telemetry authentication failed"})
+            except library.Busy as error:
+                return self._send(503,{"error":str(error)})
+            except library.ServiceError as error:
+                return self._send(502,{"error":str(error)[:250]})
             except (TypeError,ValueError) as error:
                 return self._send(400,{"error":str(error)[:250]})
-            except (urllib.error.URLError,TimeoutError) as error:
-                return self._send(502,{"error":"Local model unreachable: "+str(error)[:150]})
+            except (urllib.error.URLError,TimeoutError,socket.timeout) as error:
+                return self._send(502,{"error":"Local model unreachable or too slow: "+str(error)[:150]})
             except sqlite3.DatabaseError:
                 return self._send(500,{"error":"Database error"})
+            except Exception as error:  # never drop the connection without an answer
+                print("BLACKBOX internal error:", repr(error)[:300], file=sys.stderr, flush=True)
+                return self._send(500,{"error":"Internal error"})
 
         def do_PATCH(self):
             path=urllib.parse.urlsplit(self.path).path
             if not self._require():return
+            if path=="/api/sdr/settings":
+                try:return self._send(200,self.server.app.receiver.update_settings(self._json()))
+                except (ValueError,TypeError) as error:return self._send(400,{"error":str(error)[:250]})
             check=re.fullmatch(r"/api/checklist/(\d+)",path)
             if check:
                 try:
@@ -706,7 +1443,22 @@ def handler_factory():
 
         def do_DELETE(self):
             if not self._require():return
-            m=re.fullmatch(r"/api/(supplies|notes|messages|waypoints)/(\d+)",urllib.parse.urlsplit(self.path).path)
+            job=re.fullmatch(r"/api/ask/jobs/([A-Za-z0-9_-]{8,24})",urllib.parse.urlsplit(self.path).path)
+            if job:
+                view=self.server.app.answers.cancel(job.group(1))
+                return self._send(200,view) if view else self._send(404,{"error":"Answer not found (it may have expired)"})
+            path=urllib.parse.urlsplit(self.path).path
+            rec=re.fullmatch(r"/api/sdr/recordings/([^/]{1,120})",path)
+            fav=re.fullmatch(r"/api/sdr/favourites/(\d{1,3})",path)
+            try:
+                if rec:
+                    self.server.app.receiver.delete_recording(urllib.parse.unquote(rec.group(1)))
+                    return self._send(200,{"deleted":True})
+                if fav:
+                    return self._send(200,{"favourites":self.server.app.receiver.remove_favourite(int(fav.group(1)))})
+            except sdr.SdrError as error:
+                return self._send(404 if "No such" in str(error) else 409,{"error":str(error)})
+            m=re.fullmatch(r"/api/(supplies|notes|messages|waypoints)/(\d+)",path)
             if not m:return self._send(404,{"error":"Not found"})
             table, ident=m.groups()
             _,count=self.server.app.store.execute("DELETE FROM "+table+" WHERE id=?",(int(ident),))
@@ -718,38 +1470,109 @@ def handler_factory():
     return Handler
 
 
+def catalogue_maps():
+    """Offline maps the Forge catalogue can put in a Vault (for the empty map page), smallest first."""
+    try:
+        catalog = json.loads((ROOT / "forge" / "catalog.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items, profiles = catalog.get("items") or {}, catalog.get("profiles") or {}
+    out = []
+    for item_id, item in items.items():
+        if not isinstance(item, dict) or item.get("kind") != "pmtiles":
+            continue
+        profile = next((name for name, prof in profiles.items() if item_id in (prof.get("items") or [])), "")
+        if profile:
+            out.append({"id": item_id, "title": str(item.get("title", item_id)), "approx_gb": item.get("approx_gb"),
+                        "profile": profile})
+    return sorted(out, key=lambda m: float(m.get("approx_gb") or 0))
+
+
+def server_tls(cert, key):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_cert_chain(cert, key)
+    return context
+
+
 class Server(ThreadingHTTPServer):
-    daemon_threads=True
-    allow_reuse_address=True
-    def __init__(self,addr,app):
-        self.app=app
+    daemon_threads = True
+    allow_reuse_address = True
+    ingress_seconds = 15
+
+    def __init__(self,addr,app,*,tls=None):
+        self.app = app
+        self.tls = tls
+        self.capacity = threading.BoundedSemaphore(24)
         super().__init__(addr,handler_factory())
+
+    def get_request(self):
+        sock, address = super().get_request()
+        sock.settimeout(self.ingress_seconds)
+        if self.tls:
+            sock = self.tls.wrap_socket(sock,server_side=True,do_handshake_on_connect=False)
+        return sock, address
+
+    def process_request(self,request,address):
+        if not self.capacity.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request,address)
+        except BaseException:
+            self.capacity.release()
+            raise
+
+    def process_request_thread(self,request,address):
+        try:
+            super().process_request_thread(request,address)
+        finally:
+            self.capacity.release()
 
 
 @contextmanager
 def radio_ownership(path):
     """Hold an advisory cross-process lock for the entire radio-server life.
 
-    Jetson/Linux uses flock. A radio-enabled server refuses startup if the
-    active process already holds this lock. Other commands never take it.
+    Jetson/Linux uses flock; Windows uses an msvcrt byte-range lock. A radio-enabled server refuses
+    startup if another process already holds this lock. Other commands never take it.
     """
-    if os.name != "posix":
-        raise OSError("Radio bridge ownership lock requires a POSIX host")
-    import fcntl
     lock_path=Path(str(path)+".radio.lock")
-    fd=os.open(lock_path,os.O_CREAT|os.O_RDWR,0o600)
-    try:
-        os.fchmod(fd,0o600)
+    if os.name == "posix":
+        import fcntl
+        fd=os.open(lock_path,os.O_CREAT|os.O_RDWR,0o600)
         try:
-            fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise OSError("Radio bridge already owned by another server") from None
-        try:
-            yield
+            os.fchmod(fd,0o600)
+            try:
+                fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise OSError("Radio bridge already owned by another server") from None
+            try:
+                yield
+            finally:
+                fcntl.flock(fd,fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fd,fcntl.LOCK_UN)
-    finally:
-        os.close(fd)
+            os.close(fd)
+    elif os.name == "nt":
+        import msvcrt
+        fd=os.open(lock_path,os.O_CREAT|os.O_RDWR)
+        try:
+            try:
+                msvcrt.locking(fd,msvcrt.LK_NBLCK,1)
+            except OSError:
+                raise OSError("Radio bridge already owned by another server") from None
+            try:
+                yield
+            finally:
+                os.lseek(fd,0,os.SEEK_SET)
+                try:
+                    msvcrt.locking(fd,msvcrt.LK_UNLCK,1)
+                except OSError:
+                    pass
+        finally:
+            os.close(fd)
+    else:
+        raise OSError("Radio bridge ownership lock needs flock (Linux) or msvcrt (Windows)")
 
 
 def serve(app,host="127.0.0.1",port=8765):
@@ -762,16 +1585,34 @@ def serve(app,host="127.0.0.1",port=8765):
     guard=radio_ownership(app.store.path) if app.radio_enabled else nullcontext()
     with guard:
         server=Server((host,port),app)
+        node_listener = None
         try:
+            if app.node_registry:
+                from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+                if not Path(app.node_registry).is_file():
+                    raise ValueError("Node registry is missing")
+                cert = os.environ.get("BLACKBOX_NODE_TLS_CERT")
+                key = os.environ.get("BLACKBOX_NODE_TLS_KEY")
+                if not cert or not key:
+                    raise ValueError("Node telemetry requires a TLS certificate and key")
+                address = (os.environ.get("BLACKBOX_NODE_HOST","127.0.0.1"),int(os.environ.get("BLACKBOX_NODE_PORT","8766")))
+                node_listener = Server(address,app,tls=server_tls(cert,key))
+                threading.Thread(target=node_listener.serve_forever,daemon=True).start()
             if app.radio_enabled:
                 app.store.recover_radio_outbox()
                 from radio_bridge import RadioWorker
                 app.worker=RadioWorker(app)
                 app.worker.start()
+            app.places.ensure()      # builds the offline place index in the background when the maps changed
             print(f"BLACKBOX {VERSION} listening at http://{host}:{server.server_address[1]}",flush=True)
             server.serve_forever()
         finally:
+            if node_listener:
+                node_listener.shutdown()
+                node_listener.server_close()
             server.server_close()
+            app.places.close()
+            app.receiver.close()
             if app.worker:
                 app.worker.stop()
                 app.worker.join()

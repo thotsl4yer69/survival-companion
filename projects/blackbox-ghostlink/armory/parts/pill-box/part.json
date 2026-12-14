@@ -1,0 +1,58 @@
+{
+  "id": "pill-box",
+  "title": "Pill box",
+  "category": "first-aid",
+  "description": "Organiser with one compartment per day and a push-on lid with day dots on top. Keeps medication dry and in order in a pack.",
+  "scad": "part.scad",
+  "params": {
+    "cells": {
+      "label": "Compartments",
+      "unit": "",
+      "default": 7,
+      "min": 1,
+      "max": 8,
+      "step": 1,
+      "type": "number"
+    },
+    "cell": {
+      "label": "Compartment size",
+      "unit": "mm",
+      "default": 20,
+      "min": 14,
+      "max": 24,
+      "step": 1,
+      "type": "number"
+    },
+    "depth": {
+      "label": "Depth",
+      "unit": "mm",
+      "default": 16,
+      "min": 8,
+      "max": 30,
+      "step": 1,
+      "type": "number"
+    }
+  },
+  "variants": [
+    {
+      "id": "box",
+      "defines": {
+        "part": 0
+      }
+    },
+    {
+      "id": "lid",
+      "defines": {
+        "part": 1
+      }
+    }
+  ],
+  "print": {
+    "material": "PETG",
+    "notes": "Base: print open side up. Lid: print top face down (the dots print on the bed face). 3 walls, 20% infill."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

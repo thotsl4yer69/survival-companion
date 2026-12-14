@@ -1,0 +1,53 @@
+{
+  "id": "hose-barb-coupler",
+  "title": "Hose barb coupler",
+  "category": "water",
+  "description": "Joins two hoses of the same or different inner diameter. Use for gravity-feed water, rain-tank and irrigation lines. Add a hose clamp or wire over each barb.",
+  "scad": "part.scad",
+  "params": {
+    "hose_a": {
+      "label": "Hose A inner diameter",
+      "unit": "mm",
+      "default": 12,
+      "min": 4,
+      "max": 25,
+      "step": 0.5,
+      "type": "number"
+    },
+    "hose_b": {
+      "label": "Hose B inner diameter",
+      "unit": "mm",
+      "default": 12,
+      "min": 4,
+      "max": 25,
+      "step": 0.5,
+      "type": "number"
+    },
+    "barbs": {
+      "label": "Barbs per side",
+      "unit": "",
+      "default": 3,
+      "min": 2,
+      "max": 5,
+      "step": 1,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Wall thickness",
+      "unit": "mm",
+      "default": 1.6,
+      "min": 1.2,
+      "max": 3,
+      "step": 0.1,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print upright. 100% infill is stronger for pressurised lines."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

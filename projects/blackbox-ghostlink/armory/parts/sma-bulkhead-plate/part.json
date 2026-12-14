@@ -1,0 +1,67 @@
+{
+  "id": "sma-bulkhead-plate",
+  "title": "SMA bulkhead plate",
+  "category": "comms",
+  "description": "Mounts an SMA bulkhead connector (antenna feed-through) on a flat plate or a right-angle bracket, with two countersunk screw holes. For enclosures, vehicles and masts.",
+  "scad": "part.scad",
+  "params": {
+    "hole_d": {
+      "label": "SMA hole",
+      "unit": "mm",
+      "default": 6.6,
+      "min": 6,
+      "max": 8,
+      "step": 0.1,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Plate thickness",
+      "unit": "mm",
+      "default": 3,
+      "min": 2,
+      "max": 6,
+      "step": 0.5,
+      "type": "number"
+    },
+    "width": {
+      "label": "Plate width",
+      "unit": "mm",
+      "default": 36,
+      "min": 26,
+      "max": 60,
+      "step": 1,
+      "type": "number"
+    },
+    "screw_d": {
+      "label": "Screw size",
+      "unit": "mm",
+      "default": 3.4,
+      "min": 2.5,
+      "max": 5,
+      "step": 0.1,
+      "type": "number"
+    }
+  },
+  "variants": [
+    {
+      "id": "flat",
+      "defines": {
+        "angle": 0
+      }
+    },
+    {
+      "id": "bracket",
+      "defines": {
+        "angle": 1
+      }
+    }
+  ],
+  "print": {
+    "material": "PETG",
+    "notes": "Flat plate: print flat. Bracket: print on its base leg; the SMA hole bridges. 4 walls, 40% infill."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

@@ -1,0 +1,76 @@
+{
+  "id": "project-box",
+  "title": "Project box",
+  "category": "electronics",
+  "description": "Screw-lid enclosure for an ESP32, LoRa node, battery pack or radio bits: corner posts for M3 self-tapping screws, a lid with a locating lip and countersunk holes, and an optional cable gland hole in one end. Inside sizes are what you set.",
+  "scad": "part.scad",
+  "params": {
+    "inner_l": {
+      "label": "Inside length",
+      "unit": "mm",
+      "default": 80,
+      "min": 30,
+      "max": 160,
+      "step": 1,
+      "type": "number"
+    },
+    "inner_w": {
+      "label": "Inside width",
+      "unit": "mm",
+      "default": 50,
+      "min": 20,
+      "max": 120,
+      "step": 1,
+      "type": "number"
+    },
+    "inner_h": {
+      "label": "Inside height",
+      "unit": "mm",
+      "default": 30,
+      "min": 15,
+      "max": 80,
+      "step": 1,
+      "type": "number"
+    },
+    "wall": {
+      "label": "Wall",
+      "unit": "mm",
+      "default": 2.4,
+      "min": 1.6,
+      "max": 4,
+      "step": 0.2,
+      "type": "number"
+    },
+    "gland_d": {
+      "label": "Cable hole (0 for none)",
+      "unit": "mm",
+      "default": 12.5,
+      "min": 0,
+      "max": 20,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "variants": [
+    {
+      "id": "base",
+      "defines": {
+        "part": 0
+      }
+    },
+    {
+      "id": "lid",
+      "defines": {
+        "part": 1
+      }
+    }
+  ],
+  "print": {
+    "material": "PETG",
+    "notes": "Base: print open side up. Lid: print outside face down (the lip points up). 3 walls, 20% infill. Four M3 x 10 self-tapping screws."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

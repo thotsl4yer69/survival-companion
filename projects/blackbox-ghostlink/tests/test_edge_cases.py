@@ -19,7 +19,7 @@ class HttpEdgeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp=tempfile.TemporaryDirectory()
-        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3',token='123456789012345678901234567890',node_key='node12345678')
+        cls.host=app.Blackbox(Path(cls.tmp.name)/'test.sqlite3',token='123456789012345678901234567890')
         cls.server=app.Server(('127.0.0.1',0),cls.host)
         cls.thread=threading.Thread(target=cls.server.serve_forever,daemon=True);cls.thread.start()
         cls.base='http://127.0.0.1:'+str(cls.server.server_address[1])
@@ -103,38 +103,82 @@ class HttpEdgeTests(unittest.TestCase):
 
 
 class LocalAssistantTests(unittest.TestCase):
+    """The legacy /api/assistant: model answers take the Ask page's gated path (cited, entailment-checked)."""
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory()
         self.host=app.Blackbox(Path(self.tmp.name)/'test.sqlite3',model='an-installed-model-only')
 
     def tearDown(self):self.tmp.cleanup()
 
-    def test_model_request_is_loopback_and_response_is_marked_uncertain(self):
-        class Dummy:
-            def __enter__(self):return self
-            def __exit__(self,*args):pass
-            def read(self,n):return json.dumps({'response':'Citation not found; verify locally'}).encode()
-        def fake(request,timeout):
-            self.assertEqual(request.full_url,'http://127.0.0.1:11434/api/generate')
-            data=json.loads(request.data)
-            self.assertEqual(data['model'],'an-installed-model-only')
-            self.assertIn('Only cite',data['prompt'])
-            return Dummy()
-        class Opener:
-            def open(self,request,timeout):return fake(request,timeout)
-        original=urllib.request.build_opener
-        def secure_opener(*handlers):
-            self.assertTrue(any(isinstance(h,urllib.request.ProxyHandler) and not h.proxies for h in handlers))
-            self.assertTrue(any(isinstance(h,urllib.request.HTTPRedirectHandler) and type(h) is not urllib.request.HTTPRedirectHandler for h in handlers))
-            return Opener()
-        with patch('urllib.request.build_opener',side_effect=secure_opener):
+    def test_model_answers_go_through_the_cited_answer_gate(self):
+        seen={}
+        def gated(question,**kw):
+            seen.update(kw,question=question)
+            return {'mode':'model','answer':'Boil it for a minute [1].','sources':[{'n':1,'title':'Water'}],'fully_cited':True}
+        with patch.object(self.host.library,'ask',side_effect=gated):
             result=self.host.assist('water',True)
-        self.assertEqual(result['mode'],'local-ollama')
-        self.assertIn('not verified',result['warning'])
+        self.assertEqual((seen['question'],seen['model']),('water','an-installed-model-only'))
+        self.assertIs(seen['link'].__func__,app.Blackbox.link_for)
+        self.assertEqual(result['mode'],'model')
+        self.assertIn('not emergency or medical advice',result['warning'])
+
+    def test_a_withheld_answer_keeps_its_safety_warning(self):
+        withheld={'mode':'extractive','answer':'quoted lines','sources':[],'safety_warning':'Not entailed: quoting the sources.'}
+        with patch.object(self.host.library,'ask',return_value=withheld):
+            result=self.host.assist('water',True)
+        self.assertEqual((result['mode'],result['warning']),('extractive','Not entailed: quoting the sources.'))
+
+    def test_without_a_model_it_searches_and_cloud_models_are_refused(self):
+        self.assertEqual(self.host.assist('water',False)['mode'],'offline-search')
+        self.host.model=''
+        with self.assertRaises(ValueError):self.host.assist('water',True)
+        self.host.model='kimi-k2.5:cloud'
+        with self.assertRaises(ValueError):self.host.assist('water',True)
 
     def test_numeric_and_utf8_input_bounds(self):
         with self.assertRaises(ValueError):app.safe_number(float('nan'),'charge')
         with self.assertRaises(ValueError):app.bad_text('X'*600,'label',100)
         with self.assertRaises(ValueError):app.bad_text('\x00','label',10)
+
+class AssistantRegressionTests(unittest.TestCase):
+    """0.4.1: plain questions find documents."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory()
+        self.host=app.Blackbox(Path(self.tmp.name)/'test.sqlite3',model='qwen3:4b')
+
+    def tearDown(self):self.tmp.cleanup()
+
+    def test_plain_question_finds_the_water_document(self):
+        for fts in (True,False):
+            with self.subTest(fts=fts):
+                self.host.store.fts=fts
+                hits=self.host.store.search_knowledge('How do I make water safe to drink?')
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]['slug'],'01-water')
+        self.assertEqual(self.host.store.search_knowledge('xyzzy plugh frobnicate'),[])
+
+    def test_stopword_only_and_long_questions(self):
+        self.assertIsInstance(self.host.store.search_knowledge('how to'),list)
+        self.host.store.search_knowledge('water '*80)           # assist() allows 500 characters; search must too
+
+
+class OversizedBodyTests(unittest.TestCase):
+    """0.4.1: an oversized body is drained, so the client gets the 400 (Windows reset the connection before)."""
+    def test_large_body_gets_a_400(self):
+        tmp=tempfile.TemporaryDirectory()
+        host=app.Blackbox(Path(tmp.name)/'test.sqlite3')
+        srv=app.Server(('127.0.0.1',0),host)
+        thread=threading.Thread(target=srv.serve_forever,daemon=True);thread.start()
+        try:
+            body=json.dumps({'title':'A','body':'A'*(app.MAX_DRAIN-200)}).encode()
+            req=urllib.request.Request(f'http://127.0.0.1:{srv.server_address[1]}/api/notes',data=body,method='POST',
+                                       headers={'Content-Type':'application/json'})
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req,timeout=10)
+            self.assertEqual(ctx.exception.code,400)
+            self.assertIn('64 KiB',json.loads(ctx.exception.read())['error'])
+        finally:
+            srv.shutdown();srv.server_close();thread.join(2);tmp.cleanup()
+
 
 if __name__=='__main__':unittest.main()

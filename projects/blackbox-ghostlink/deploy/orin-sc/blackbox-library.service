@@ -1,0 +1,31 @@
+[Unit]
+Description=BLACKBOX offline library (kiwix-serve on 127.0.0.1:8790, Vault on the NVMe)
+After=local-fs.target network.target
+RequiresMountsFor=/mnt/orin-ai
+Before=blackbox.service
+
+[Service]
+Type=simple
+User=blackbox
+Group=blackbox
+WorkingDirectory=/mnt/orin-ai/blackbox/app
+EnvironmentFile=/etc/blackbox/blackbox.env
+# kiwix only: the model is the Orin's sc-llm (Sentient Core's model switcher), never an Ollama of BLACKBOX's own.
+ExecStart=/usr/bin/python3 /mnt/orin-ai/blackbox/app/blackbox_up.py --services kiwix
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+# The Orin has 8 GB shared with the GPU: keep kiwix small and behind Sentient Core for CPU and disk.
+MemoryHigh=400M
+MemoryMax=600M
+Nice=10
+IOWeight=50
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/orin-ai/blackbox/state
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

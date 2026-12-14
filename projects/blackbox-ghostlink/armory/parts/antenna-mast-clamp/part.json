@@ -1,0 +1,53 @@
+{
+  "id": "antenna-mast-clamp",
+  "title": "Antenna mast clamp",
+  "category": "comms",
+  "description": "Holds an SMA bulkhead antenna (GHOSTLINK LoRa node, RTL-SDR antenna) clear of a pole. A V-groove saddle grips any pole size, two cable ties go through tunnels under it, and a tapered rib stiffens the arm. Two screw holes also fix it to a wall or post.",
+  "scad": "part.scad",
+  "params": {
+    "pole_d": {
+      "label": "Pole diameter",
+      "unit": "mm",
+      "default": 25,
+      "min": 10,
+      "max": 50,
+      "step": 1,
+      "type": "number"
+    },
+    "sma_d": {
+      "label": "SMA bulkhead hole",
+      "unit": "mm",
+      "default": 6.6,
+      "min": 6,
+      "max": 13,
+      "step": 0.1,
+      "type": "number"
+    },
+    "standoff": {
+      "label": "Antenna distance from pole",
+      "unit": "mm",
+      "default": 40,
+      "min": 20,
+      "max": 80,
+      "step": 5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Arm thickness",
+      "unit": "mm",
+      "default": 6,
+      "min": 4,
+      "max": 10,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat on the saddle base. 4 walls, 40% infill. Use UV-resistant cable ties; seal the SMA joint with self-amalgamating tape."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "2.0"
+}

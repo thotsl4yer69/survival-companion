@@ -1,0 +1,35 @@
+{
+  "id": "bottle-hanger",
+  "title": "Bottle hanger",
+  "category": "water",
+  "description": "Snaps round a bottle neck under the cap collar and hooks onto a belt, strap, branch or pack loop.",
+  "scad": "part.scad",
+  "params": {
+    "neck_d": {
+      "label": "Neck diameter under the collar",
+      "unit": "mm",
+      "default": 25,
+      "min": 20,
+      "max": 40,
+      "step": 0.5,
+      "type": "number"
+    },
+    "thickness": {
+      "label": "Thickness",
+      "unit": "mm",
+      "default": 5,
+      "min": 3,
+      "max": 8,
+      "step": 0.5,
+      "type": "number"
+    }
+  },
+  "print": {
+    "material": "PETG",
+    "notes": "Print flat. 4 walls, 30% infill. Measure the neck just under the collar."
+  },
+  "licence": "Original BLACKBOX design (owner's rights)",
+  "commercial": "yes",
+  "author": "BLACKBOX / MAZLABZ",
+  "version": "1.0"
+}

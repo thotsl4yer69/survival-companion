@@ -1,0 +1,28 @@
+[Unit]
+Description=BLACKBOX offline library (kiwix-serve + Ollama from the Vault)
+After=local-fs.target network.target
+Before=blackbox.service
+
+[Service]
+Type=simple
+User=blackbox
+Group=blackbox
+WorkingDirectory=/opt/blackbox
+EnvironmentFile=/etc/blackbox/blackbox.env
+# Runs kiwix-serve from the Vault's runtimes/ folder, and Ollama with OLLAMA_MODELS=<Vault>/ai/ollama unless an
+# Ollama service is already listening on 127.0.0.1:11434. Both bind to loopback only.
+ExecStart=/usr/bin/python3 /opt/blackbox/blackbox_up.py --services kiwix,ollama
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/blackbox
+UMask=0077
+# The Jetson GPU device nodes (/dev/nvhost-*, /dev/nvmap) must stay visible to Ollama: do not set PrivateDevices.
+# The blackbox user needs the 'video' and 'render' groups for GPU access: sudo usermod -aG video,render blackbox
+
+[Install]
+WantedBy=multi-user.target
