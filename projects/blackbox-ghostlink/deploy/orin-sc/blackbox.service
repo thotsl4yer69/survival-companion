@@ -1,0 +1,29 @@
+[Unit]
+Description=BLACKBOX offline survival companion (http://<orin>:8765, answers through the Orin's sc-llm)
+After=network.target blackbox-library.service sc-llm.service
+Wants=blackbox-library.service
+RequiresMountsFor=/mnt/orin-ai
+
+[Service]
+Type=simple
+User=blackbox
+Group=blackbox
+WorkingDirectory=/mnt/orin-ai/blackbox/app
+EnvironmentFile=/etc/blackbox/blackbox.env
+ExecStart=/usr/bin/python3 /mnt/orin-ai/blackbox/app/app.py
+Restart=on-failure
+RestartSec=5
+MemoryHigh=350M
+MemoryMax=500M
+Nice=5
+IOWeight=50
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/mnt/orin-ai/blackbox/state
+UMask=0077
+# No device groups: the RTL-SDR stays with sc-sdr and any Meshtastic radio stays unclaimed.
+
+[Install]
+WantedBy=multi-user.target

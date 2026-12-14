@@ -1248,6 +1248,174 @@ class OllamaClient:
         return vectors
 
 
+class OpenAIClient(OllamaClient):
+    """A llama.cpp llama-server (or any OpenAI-compatible server) that already has its model loaded.
+
+    For hosts where another service owns the model, such as the Orin's sc-llm with its model switcher: BLACKBOX
+    only ever answers with whatever model is loaded and never asks for one to be loaded, pulled or kept alive,
+    so there is one model in memory at a time. The model is listed as '<file stem>:loaded'; the name in each
+    request is informational (a single-model llama-server answers with what it has). There is no embedding
+    model, so ranking stays on keywords and the source prior."""
+
+    TAG = ":loaded"
+
+    def models(self) -> List[dict]:
+        status, _, raw = http_request(self.base + "/v1/models", timeout=5, max_bytes=4 << 20)
+        if status != 200:
+            raise ServiceError(f"the model server answered HTTP {status}")
+        data = parse_json(raw)
+        out = []
+        for m in data.get("data", []) or []:
+            if not isinstance(m, dict) or not isinstance(m.get("id"), str):
+                continue
+            meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+            stem = re.sub(r"\.gguf$", "", m["id"].rsplit("/", 1)[-1], flags=re.I) or "model"
+            params = meta.get("n_params")
+            out.append({"name": stem.replace(":", "-") + self.TAG, "size": int(meta.get("size") or 0),
+                        "family": "", "quantization": "", "capabilities": ["completion"],
+                        "parameters": f"{params / 1e9:.1f}B" if isinstance(params, (int, float)) and params else ""})
+        return out
+
+    def capabilities(self, name: str, details: dict) -> List[str]:
+        return ["completion"]
+
+    @staticmethod
+    def _body(model: str, messages: List[dict], options: Optional[dict], stream: bool) -> dict:
+        opts = options or {}
+        body = {"model": model[:-len(OpenAIClient.TAG)] if model.endswith(OpenAIClient.TAG) else model,
+                "messages": messages, "stream": stream}
+        if isinstance(opts.get("num_predict"), int) and opts["num_predict"] > 0:
+            body["max_tokens"] = opts["num_predict"]
+        for key in ("temperature", "top_p", "seed"):
+            if isinstance(opts.get(key), (int, float)):
+                body[key] = opts[key]
+        if stream:
+            body["stream_options"] = {"include_usage": True}
+        return body       # num_ctx is the server's own setting: a request cannot change it
+
+    @staticmethod
+    def _stats(timings: dict, usage: dict, finish: str) -> dict:
+        stats: dict = {}
+        if isinstance(timings.get("prompt_n"), int):
+            stats["prompt_eval_count"] = timings["prompt_n"]
+        elif isinstance(usage.get("prompt_tokens"), int):
+            stats["prompt_eval_count"] = usage["prompt_tokens"]
+        if isinstance(timings.get("predicted_n"), int):
+            stats["eval_count"] = timings["predicted_n"]
+        elif isinstance(usage.get("completion_tokens"), int):
+            stats["eval_count"] = usage["completion_tokens"]
+        if isinstance(timings.get("predicted_ms"), (int, float)):
+            stats["eval_duration"] = int(timings["predicted_ms"] * 1e6)
+        total = sum(timings.get(k) or 0 for k in ("prompt_ms", "predicted_ms")
+                    if isinstance(timings.get(k), (int, float)))
+        if total:
+            stats["total_duration"] = int(total * 1e6)
+        stats["done_reason"] = "length" if finish == "length" else ("stop" if finish else "")
+        return stats
+
+    def chat(self, model: str, messages: List[dict], *, options: Optional[dict] = None,
+             timeout: Optional[float] = None, think=None, progress: Optional[Callable[[dict], None]] = None,
+             cancel: Optional[CancelToken] = None) -> Tuple[str, dict]:
+        timeout = timeout or self.timeout
+        if progress is None and cancel is None:
+            status, data = self._post("/v1/chat/completions", self._body(model, messages, options, False), timeout)
+            if status != 200:
+                err = data.get("error")
+                err = err.get("message", "") if isinstance(err, dict) else err
+                raise ServiceError(f"the model server failed (HTTP {status}): {str(err or '')[:200]}")
+            choice = (data.get("choices") or [{}])[0] if isinstance(data.get("choices"), list) else {}
+            message = choice.get("message") if isinstance(choice.get("message"), dict) else {}
+            content = str(message.get("content") or "")
+            thinking = str(message.get("reasoning_content") or "")
+            stats = self._stats(data.get("timings") if isinstance(data.get("timings"), dict) else {},
+                                data.get("usage") if isinstance(data.get("usage"), dict) else {},
+                                str(choice.get("finish_reason") or ""))
+        else:
+            content, thinking, stats = self._stream(self._body(model, messages, options, True), timeout,
+                                                    progress, cancel)
+        stats["thinking_chars"] = len(thinking)
+        return THINK_OPEN.sub("", THINK.sub("", content)).strip(), stats
+
+    def _stream(self, body: dict, timeout: float, progress: Optional[Callable[[dict], None]],
+                cancel: Optional[CancelToken]) -> Tuple[str, str, dict]:
+        """Server-sent events from /v1/chat/completions, read in short steps like the Ollama stream so cancel
+        and the deadline are noticed promptly; closing the socket stops generation."""
+        parts = urllib.parse.urlsplit(self.base)
+        closed = loopback_closed(self.base)
+        if closed:
+            raise ServiceError(f"{parts.netloc} unreachable: nothing is listening ({closed})")
+        content: List[str] = []
+        thinking: List[str] = []
+        timings: dict = {}
+        usage: dict = {}
+        finish = ""
+        chunks = 0
+        done = False
+        stream = _HTTPStream(parts.hostname, parts.port or 80, cancel, time.monotonic() + timeout)
+        try:
+            status, raw = stream.post((parts.path.rstrip("/") or "") + "/v1/chat/completions",
+                                      json.dumps(body).encode("utf-8"), f"{parts.hostname}:{parts.port or 80}")
+            if status != 200:
+                raise ServiceError(f"the model server failed (HTTP {status}): "
+                                   f"{raw[:200].decode('utf-8', 'replace')}")
+            for line in stream.lines():
+                line = line.strip()
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == b"[DONE]":
+                    done = True
+                    break
+                try:
+                    chunk = json.loads(payload.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    raise ServiceError("malformed streamed reply from the model server") from None
+                if not isinstance(chunk, dict):
+                    continue
+                if chunk.get("error"):
+                    raise ServiceError(f"the model server failed: {str(chunk['error'])[:200]}")
+                if isinstance(chunk.get("timings"), dict):
+                    timings = chunk["timings"]
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                for choice in chunk.get("choices") or []:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get("delta") if isinstance(choice.get("delta"), dict) else {}
+                    if delta.get("content"):
+                        content.append(str(delta["content"]))
+                    if delta.get("reasoning_content"):
+                        thinking.append(str(delta["reasoning_content"]))
+                    if choice.get("finish_reason"):
+                        finish = str(choice["finish_reason"])
+                chunks += 1
+                if progress is not None:
+                    progress({"phase": "writing" if content else "thinking", "tokens": chunks})
+        except _StreamTimeout:
+            raise ServiceError(f"the local model took longer than {timeout:.0f} s; raise "
+                               "BLACKBOX_OLLAMA_TIMEOUT or switch to a smaller model") from None
+        except NETWORK_ERRORS as err:
+            raise ServiceError(f"{parts.netloc} unreachable: {getattr(err, 'reason', err)}") from None
+        finally:
+            stream.close()
+        if not done and not finish:
+            raise ServiceError("the model server closed the answer stream before it finished")
+        return "".join(content), "".join(thinking), self._stats(timings, usage, finish)
+
+    def embed(self, model: str, inputs: List[str], timeout: float = 60) -> List[List[float]]:
+        raise ServiceError("no embedding model on this model server")
+
+
+def model_client(base_url: Optional[str] = None) -> OllamaClient:
+    """Ollama by default; BLACKBOX_LLM_API=openai for a llama-server whose model another service manages."""
+    api = os.environ.get("BLACKBOX_LLM_API", "ollama").strip().lower()
+    if api in ("openai", "llama.cpp", "llamacpp", "llama-server"):
+        return OpenAIClient(base_url or DEFAULT_OLLAMA_URL)
+    if api not in ("", "ollama"):
+        raise ValueError("BLACKBOX_LLM_API must be ollama or openai")
+    return OllamaClient(base_url or DEFAULT_OLLAMA_URL)
+
+
 # --------------------------------------------------------------------------- vault + links
 
 def find_vault(path: Optional[str]) -> Optional[Path]:
@@ -1753,7 +1921,7 @@ class Library:
         self.vault_hint = vault or ""
         self.files = VaultFiles(self.vault)
         self.kiwix = KiwixClient(kiwix_url or DEFAULT_KIWIX_URL)
-        self.ollama = OllamaClient(ollama_url or DEFAULT_OLLAMA_URL)
+        self.ollama = model_client(ollama_url or DEFAULT_OLLAMA_URL)
         self.docs = DocIndex(self.vault / DOC_INDEX_REL if self.vault else None)
         self.preferred_model = model or ""
         self.preferred_embed = embed_model or ""
