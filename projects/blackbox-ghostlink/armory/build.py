@@ -452,7 +452,8 @@ def bundle_previews(part_ids: Optional[List[str]] = None, out: Path = PREVIEWS, 
         index[pid] = entry
     for stale in [k for k in index if k not in parts]:
         del index[stale]
-    index_path.write_text(json.dumps(index, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    # bytes, not text: Windows text mode would write CRLF, and SHA256SUMS hashes the LF file git stores
+    index_path.write_bytes((json.dumps(index, indent=1, sort_keys=True) + "\n").encode("utf-8"))
     keep = {piece["png"] for e in index.values() for piece in e["pieces"].values()}
     for png in out.glob("*.png"):
         if png.name not in keep:
